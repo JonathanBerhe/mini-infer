@@ -35,7 +35,7 @@ from typing import Any
 
 import torch
 
-from mini_infer.device import is_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device, synchronize_device
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +74,7 @@ class DecodeStepTimer:
     def __init__(self, device: torch.device | str, *, max_steps: int = 4096) -> None:
         self._device = device
         self._on_cuda = is_cuda_device(device)
+        self._on_tpu = is_tpu_device(device)
         # Old steps fall out when nobody drains, so the probe stays bounded.
         self._pending: collections.deque[_PendingStep] = collections.deque(maxlen=max_steps)
         self._previous_end: Any = None
@@ -108,6 +109,8 @@ class DecodeStepTimer:
         """Wait for the recorded steps, return their timings and forget them."""
         if not self._pending:
             return []
+        if self._on_tpu:
+            synchronize_device(self._device)
         self._pending[-1].end.synchronize()
         steps = [
             DecodeStepTiming(

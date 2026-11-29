@@ -65,6 +65,7 @@ logs/
 *.prof
 *.nsys-rep
 profiling/
+tpu_traces/
 
 # Reference papers kept locally for planning, not tracked
 docs/papers/*.pdf

@@ -185,7 +185,7 @@ if _JAX_AVAILABLE:
             correction = jnp.exp(m_prev - m_new)  # (1, 1)
             l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
             acc_new = correction * acc_prev + jax.lax.dot_general(
-                p,
+                p.astype(v.dtype),
                 v,
                 (((1,), (0,)), ((), ())),  # contract page_size
                 preferred_element_type=jnp.float32,
@@ -402,7 +402,7 @@ if _JAX_AVAILABLE:
             correction = jnp.exp(m_prev - m_new)
             l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
             acc_new = correction * acc_prev + jax.lax.dot_general(
-                p,
+                p.astype(v.dtype),
                 v,
                 (((1,), (0,)), ((), ())),  # contract page_size
                 preferred_element_type=jnp.float32,
@@ -624,7 +624,7 @@ if _JAX_AVAILABLE:
             correction = jnp.exp(m_prev - m_new)
             l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
             acc_new = correction * acc_prev + jax.lax.dot_general(
-                p,
+                p.astype(v.dtype),
                 v,
                 (((1,), (0,)), ((), ())),  # contract page_size
                 preferred_element_type=jnp.float32,

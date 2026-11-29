@@ -9,6 +9,9 @@ device), but the device piece itself comes from here.
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 import torch
 
 
@@ -16,11 +19,100 @@ def is_cuda_device(device: torch.device | str) -> bool:
     """Whether a torch device is a CUDA device.
 
     Accepts both string ("cuda", "cuda:0", "cpu", ...) and `torch.device`
-    inputs so call sites don't have to normalize first.
+    inputs so call sites do not have to normalize first.
     """
     if isinstance(device, str):
         return device == "cuda" or device.startswith("cuda:")
     return device.type == "cuda"
+
+
+def is_tpu_device(device: torch.device | str) -> bool:
+    """Whether a torch device is a TorchTPU device.
+
+    Accepts both string ("tpu", "tpu:0", ...) and `torch.device` inputs.
+    """
+    if isinstance(device, str):
+        return device == "tpu" or device.startswith("tpu:")
+    return device.type == "tpu"
+
+
+def _load_torch_tpu() -> Any | None:
+    """Import `torch_tpu` if installed so the `"tpu"` device backend registers.
+
+    Returns the imported module or `None` when `torch_tpu` is absent.
+    """
+    try:
+        return importlib.import_module("torch_tpu")
+    except ImportError:
+        return None
+
+
+def tpu_is_available() -> bool:
+    """Whether TorchTPU is installed and a TPU device is reachable.
+
+    Uses PyTorch's stable `torch.accelerator` API first, because TorchTPU's
+    `torch.tpu.is_available` is an internal PrivateUse1 hook that raises
+    `RuntimeError` when called directly. Safe to call on hosts without
+    `torch_tpu` or TPU hardware.
+    """
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None:
+        if _load_torch_tpu() is None:
+            return False
+        tpu_mod = getattr(torch, "tpu", None)
+
+    accelerator = getattr(torch, "accelerator", None)
+    if accelerator is not None:
+        try:
+            if accelerator.is_available():
+                current = accelerator.current_accelerator()
+                if current is not None and current.type == "tpu":
+                    return True
+        except RuntimeError:
+            pass
+
+    if tpu_mod is not None:
+        is_avail = getattr(tpu_mod, "is_available", None)
+        if callable(is_avail):
+            try:
+                return bool(is_avail())
+            except RuntimeError:
+                pass
+        device_count = getattr(tpu_mod, "device_count", None)
+        if callable(device_count):
+            try:
+                return int(device_count()) > 0
+            except RuntimeError:
+                pass
+    return False
+
+
+def synchronize_device(device: torch.device | str) -> None:
+    """Wait for queued operations on `device` to finish.
+
+    Supports CUDA, TorchTPU, and MPS. CPU is a no-op.
+    """
+    if is_cuda_device(device):
+        torch.cuda.synchronize(device)
+        return
+    if is_tpu_device(device):
+        accelerator = getattr(torch, "accelerator", None)
+        if accelerator is not None and callable(getattr(accelerator, "synchronize", None)):
+            try:
+                if accelerator.is_available():
+                    current = accelerator.current_accelerator()
+                    if current is not None and current.type == "tpu":
+                        accelerator.synchronize()
+                        return
+            except RuntimeError:
+                pass
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and callable(getattr(tpu_mod, "synchronize", None)):
+            tpu_mod.synchronize()
+        return
+    dev_type = device.split(":", 1)[0] if isinstance(device, str) else device.type
+    if dev_type == "mps" and hasattr(torch, "mps"):
+        torch.mps.synchronize()
 
 
 def require_cuda_device(device: torch.device | str, what: str) -> None:

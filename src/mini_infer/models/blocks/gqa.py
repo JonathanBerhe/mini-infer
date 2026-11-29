@@ -185,7 +185,7 @@ class GroupedQueryAttention(nn.Module):
         `apply_rotary_pos_emb` and append through `append_kv_packed`.
         """
         pool = past_key_values._pool
-        if pool.kv_quant is None:
+        if pool.kv_quant is None and pool.kv_layout == "nhd":
             q_packed = query_states.squeeze(0)
             k_packed = key_states.squeeze(0)
             v_packed = value_states.squeeze(0)

@@ -20,8 +20,12 @@ import math
 
 import torch
 
+from mini_infer.backends.tpu.torchtpu_ops import (
+    supports_torchtpu_pallas_ops,
+    tpu_pallas_packed_attention_forward,
+)
 from mini_infer.cache.paged_kv_cache import PagedKVCache
-from mini_infer.device import is_cuda_device, require_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device, require_cuda_device
 
 try:
     from flash_attn import flash_attn_varlen_func
@@ -64,6 +68,13 @@ def effective_attention_backend(
         and kv_quant in (None, "fp8", "nvfp4")
     ):
         return "flashinfer"
+    if (
+        requested in ("tpu_pallas", "flash_attn")
+        and is_tpu_device(device)
+        and kv_quant is None
+        and supports_torchtpu_pallas_ops(device)
+    ):
+        return "tpu_pallas"
     if supports_packed_kernel(device):
         return "flash_attn"
     return "torch"
@@ -167,19 +178,33 @@ def packed_attention_forward(
     # gate because FlashInfer is independent of flash-attn — Blackwell
     # builds ship without flash-attn (no torch-2.6 wheel) but FlashInfer
     # still works.
-    from mini_infer.cache.flashinfer_backend import (
-        flashinfer_attention_forward,
-        supports_flashinfer_backend,
-    )
-
-    if (
-        cache._pool.attention_backend == "flashinfer"
-        and supports_flashinfer_backend(q.device)
-        and cache._pool.kv_quant in (None, "fp8", "nvfp4")
+    if cache._pool.attention_backend == "flashinfer" and cache._pool.kv_quant in (
+        None,
+        "fp8",
+        "nvfp4",
     ):
-        return flashinfer_attention_forward(
-            q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
+        from mini_infer.cache.flashinfer_backend import (
+            flashinfer_attention_forward,
+            supports_flashinfer_backend,
         )
+
+        if supports_flashinfer_backend(q.device):
+            return flashinfer_attention_forward(
+                q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
+            )
+
+    # TorchTPU Pallas paged-attention backend (ADR-060). Runs full-causal
+    # layers directly on the heads-first KV pool without materializing K/V.
+    # Sliding-window layers fall through to `packed_attention_torch`.
+    if (
+        cache._pool.attention_backend in ("tpu_pallas", "flash_attn")
+        and is_tpu_device(q.device)
+        and cache._pool.kv_quant is None
+        and cache._pool.kv_layout == "heads_first"
+        and window is None
+        and supports_torchtpu_pallas_ops(q.device)
+    ):
+        return tpu_pallas_packed_attention_forward(q, cache, layer_idx, cu_seqlens_q, softmax_scale)
 
     if supports_packed_kernel(q.device):
         from mini_infer.cache.turbo_kernel import (

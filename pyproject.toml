@@ -29,12 +29,12 @@ cuda = [
     # FlashInfer paged-attention kernels; CUDA-only, import-guarded.
     "flashinfer-python>=0.6.10rc1",
 ]
-# TPU-only extra for the JAX/Pallas backend (src/mini_infer/backends/tpu).
+# TPU-only extra for the Pallas backend (`src/mini_infer/backends/tpu`).
 # Plain `jax`, NOT `jax[tpu]`: plain JAX runs Pallas kernels in interpret mode
-# on CPU (pallas_call(..., interpret=True)), which is enough to develop and
-# parity-test the kernels with no TPU hardware. Imports of `jax` in the codebase
-# are try/except guarded so the base (non-TPU) install still imports. Real TPU
-# execution needs `jax[tpu]` installed separately on a TPU host.
+# on CPU (`pallas_call(..., interpret=True)`), which tests kernel math with no
+# TPU hardware. Imports of `jax` and `torch_tpu` are try/except guarded so the
+# base install imports everywhere. Real TPU execution installs `torch_tpu`
+# (from PyTorch's CPU wheel index) alongside `jax[tpu]` on the TPU host.
 tpu = [
     "jax>=0.4",
 ]
@@ -120,7 +120,7 @@ follow_imports = "skip"
 # (jax.experimental.pallas) we do not type-check against. Skipping it also lets
 # the `jax = None` fallback bindings type-check on non-JAX installs.
 [[tool.mypy.overrides]]
-module = ["jax", "jax.*"]
+module = ["jax", "jax.*", "torch_tpu", "torch_tpu.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
@@ -140,4 +140,5 @@ markers = [
     "requires_model: requires downloading a real HF model (~1GB); runs locally, skipped in CI",
     "large_model: needs a multi-GB checkpoint and as much RAM; skipped unless --run-large-models is passed",
     "requires_cuda: requires a CUDA GPU (e.g. for Triton kernels); skipped in CI and on MPS/CPU",
+    "requires_tpu: requires a Google Cloud TPU with TorchTPU; skipped in CI and on non-TPU hosts",
 ]
