@@ -62,14 +62,17 @@ class StaticStep:
     plan_params: tuple[Any, ...] | None = None
     # A CUDA event after the last copy out of `staging`; None on other devices.
     copy_done: Any = None
-    # Optional TPU Pallas static-step buffers (allocated only when `max_pages > 0`).
-    # `block_tables` has shape `(slots, max_pages)` and `seq_lens` has shape
-    # `(slots,)`, both int32 on device, with host staging twins for one copy per step.
+    # Optional TPU Pallas static-step views inside `flat` and `staging`
+    # (allocated only when `max_pages > 0`). Packing them at the tail of `flat`
+    # keeps `max_pages == 0` (CUDA) unchanged while letting TPU move all step
+    # metadata in one host-to-device copy.
     max_pages: int = 0
     block_tables: torch.Tensor | None = None
     seq_lens: torch.Tensor | None = None
+    position_ids: torch.Tensor | None = None
     host_block_tables: torch.Tensor | None = None
     host_seq_lens: torch.Tensor | None = None
+    host_position_ids: torch.Tensor | None = None
 
     @property
     def padded(self) -> bool:
@@ -95,7 +98,11 @@ class StaticStep:
         qo_end = 2 * rows + slots + 1
         indptr_end = qo_end + slots + 1
         indices_end = indptr_end + capacity
-        length = indices_end + slots
+        last_page_end = indices_end + slots
+        bt_end = last_page_end + slots * max_pages
+        sl_end = bt_end + slots
+        pos_end = sl_end + rows
+        length = pos_end if max_pages > 0 else last_page_end
         on_cuda = is_cuda_device(device)
         flat = torch.zeros(length, dtype=torch.int32, device=device)
         staging = torch.zeros(length, dtype=torch.int32, pin_memory=on_cuda)
@@ -106,15 +113,20 @@ class StaticStep:
 
         block_tables: torch.Tensor | None = None
         seq_lens: torch.Tensor | None = None
+        position_ids: torch.Tensor | None = None
         host_block_tables: torch.Tensor | None = None
         host_seq_lens: torch.Tensor | None = None
+        host_position_ids: torch.Tensor | None = None
         if max_pages > 0:
-            block_tables = torch.full(
-                (slots, max_pages), scratch_block, dtype=torch.int32, device=device
-            )
-            seq_lens = torch.ones((slots,), dtype=torch.int32, device=device)
-            host_block_tables = torch.full((slots, max_pages), scratch_block, dtype=torch.int32)
-            host_seq_lens = torch.ones((slots,), dtype=torch.int32)
+            host_block_tables = staging[last_page_end:bt_end].view(slots, max_pages)
+            host_seq_lens = staging[bt_end:sl_end]
+            host_position_ids = staging[sl_end:pos_end].view(1, rows)
+            host_block_tables.fill_(scratch_block)
+            host_seq_lens.fill_(1)
+            flat.copy_(staging, non_blocking=on_cuda)
+            block_tables = flat[last_page_end:bt_end].view(slots, max_pages)
+            seq_lens = flat[bt_end:sl_end]
+            position_ids = flat[sl_end:pos_end].view(1, rows)
 
         return cls(
             rows=rows,
@@ -128,16 +140,18 @@ class StaticStep:
             qo_indptr=flat[2 * rows : qo_end],
             indptr=flat[qo_end:indptr_end],
             indices=flat[indptr_end:indices_end],
-            last_page_len=flat[indices_end:],
+            last_page_len=flat[indices_end:last_page_end],
             host_qo_indptr=staging[2 * rows : qo_end],
             host_indptr=staging[qo_end:indptr_end],
-            host_last_page_len=staging[indices_end:],
+            host_last_page_len=staging[indices_end:last_page_end],
             cu_seqlens_q=cu_seqlens_q,
             max_pages=max_pages,
             block_tables=block_tables,
             seq_lens=seq_lens,
+            position_ids=position_ids,
             host_block_tables=host_block_tables,
             host_seq_lens=host_seq_lens,
+            host_position_ids=host_position_ids,
         )
 
 
@@ -1236,27 +1250,32 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         start = len(head)
         staging[start : start + len(indices)] = torch.tensor(indices, dtype=torch.int32)
         start += step.capacity
-        staging[start:] = torch.tensor(last_page_lens, dtype=torch.int32)
+        last_page_end = start + step.slots
+        staging[start:last_page_end] = torch.tensor(last_page_lens, dtype=torch.int32)
         non_blocking = is_cuda_device(step.flat.device)
-        if step.block_tables is not None and step.seq_lens is not None:
-            assert step.host_block_tables is not None and step.host_seq_lens is not None
-            step.host_block_tables.fill_(step.scratch_block)
-            step.host_seq_lens.fill_(1)
+        if step.max_pages > 0:
+            max_pages = step.max_pages
+            scratch = step.scratch_block
+            bt_flat: list[int] = []
+            sl_flat: list[int] = []
             for batch_idx in range(active):
                 blocks = self._block_ids[batch_idx]
-                n_pages = (self._num_tokens[batch_idx] + block_size - 1) // block_size
-                if n_pages > step.max_pages:
+                seq_len = self._num_tokens[batch_idx]
+                n_pages = (seq_len + block_size - 1) // block_size
+                if n_pages > max_pages:
                     raise RuntimeError(
                         f"slot {batch_idx} needs {n_pages} pages, exceeding static step "
-                        f"max_pages={step.max_pages}"
+                        f"max_pages={max_pages}"
                     )
-                if n_pages > 0:
-                    step.host_block_tables[batch_idx, :n_pages] = torch.tensor(
-                        blocks[:n_pages], dtype=torch.int32
-                    )
-                step.host_seq_lens[batch_idx] = self._num_tokens[batch_idx]
-            step.block_tables.copy_(step.host_block_tables, non_blocking=non_blocking)
-            step.seq_lens.copy_(step.host_seq_lens, non_blocking=non_blocking)
+                bt_flat.extend(blocks[:n_pages])
+                if n_pages < max_pages:
+                    bt_flat.extend([scratch] * (max_pages - n_pages))
+                sl_flat.append(seq_len)
+            if padding_slots:
+                bt_flat.extend([scratch] * (padding_slots * max_pages))
+                sl_flat.extend([1] * padding_slots)
+            bt_sl_end = last_page_end + step.slots * max_pages + step.slots
+            staging[last_page_end:bt_sl_end] = torch.tensor(bt_flat + sl_flat, dtype=torch.int32)
         step.flat.copy_(staging, non_blocking=non_blocking)
         if is_cuda_device(step.flat.device):
             step.copy_done = torch.cuda.Event()  # type: ignore[no-untyped-call]

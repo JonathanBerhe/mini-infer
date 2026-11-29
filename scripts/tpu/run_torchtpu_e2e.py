@@ -27,6 +27,7 @@ import torch
 
 from mini_infer.cache.packed_attention import effective_attention_backend
 from mini_infer.device import synchronize_device, tpu_is_available
+from mini_infer.engine.device_tokens import DeviceTokens
 from mini_infer.engine.model_runner import ModelRunner
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -177,6 +178,7 @@ def _benchmark_batched_decode(
     warmup_steps: int,
     measure_steps: int,
     profile_dir: Path | None,
+    async_tokens: bool = False,
 ) -> dict[str, float]:
     """Measure steady-state batched decode throughput (total tok/s and ms/step)."""
     from mini_infer.cache.paged_kv_cache import PagedKVCache
@@ -192,30 +194,52 @@ def _benchmark_batched_decode(
     prefill_logits = runner.forward_step_packed(
         cache, packed_prompt, cu_q, [0] * batch_size, last_rows_only=True
     )
-    tokens: list[int] = [int(t) for t in prefill_logits[0].argmax(dim=-1).tolist()]
     decode_cu_q = list(range(batch_size + 1))
 
-    for _ in range(warmup_steps):
-        step_logits = runner.forward_step_packed(
-            cache, tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
-        )
-        tokens = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
-    synchronize_device(device)
+    if async_tokens:
+        rows = tuple(range(batch_size))
+        dev_tokens = DeviceTokens(prefill_logits[0].argmax(dim=-1), rows)
+        for _ in range(warmup_steps):
+            step_logits = runner.forward_step_packed(
+                cache, dev_tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            dev_tokens = DeviceTokens(step_logits[0].argmax(dim=-1), rows)
+        synchronize_device(device)
 
-    t0 = time.perf_counter()
-    for _ in range(measure_steps):
-        step_logits = runner.forward_step_packed(
-            cache, tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
-        )
-        tokens = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
-    synchronize_device(device)
-    total_ms = (time.perf_counter() - t0) * 1e3
+        t0 = time.perf_counter()
+        for _ in range(measure_steps):
+            step_logits = runner.forward_step_packed(
+                cache, dev_tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            dev_tokens = DeviceTokens(step_logits[0].argmax(dim=-1), rows)
+        synchronize_device(device)
+        total_ms = (time.perf_counter() - t0) * 1e3
+
+        if profile_dir is not None:
+            _capture_xprof_trace_batch(runner, cache, dev_tokens, profile_dir, async_tokens=True)
+    else:
+        tokens: list[int] = [int(t) for t in prefill_logits[0].argmax(dim=-1).tolist()]
+        for _ in range(warmup_steps):
+            step_logits = runner.forward_step_packed(
+                cache, tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            tokens = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
+        synchronize_device(device)
+
+        t0 = time.perf_counter()
+        for _ in range(measure_steps):
+            step_logits = runner.forward_step_packed(
+                cache, tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            tokens = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
+        synchronize_device(device)
+        total_ms = (time.perf_counter() - t0) * 1e3
+
+        if profile_dir is not None:
+            _capture_xprof_trace_batch(runner, cache, tokens, profile_dir, async_tokens=False)
+
     ms_per_step = total_ms / measure_steps
     tok_per_s = (batch_size * measure_steps) / (total_ms / 1e3)
-
-    if profile_dir is not None:
-        _capture_xprof_trace_batch(runner, cache, tokens, profile_dir)
-
     cache.free()
     return {
         "batch_size": float(batch_size),
@@ -227,8 +251,10 @@ def _benchmark_batched_decode(
 def _capture_xprof_trace_batch(
     runner: ModelRunner,
     cache: Any,
-    tokens: list[int],
+    tokens: list[int] | DeviceTokens,
     profile_dir: Path,
+    *,
+    async_tokens: bool = False,
 ) -> None:
     profile_dir.mkdir(parents=True, exist_ok=True)
     activities = [torch.profiler.ProfilerActivity.CPU]
@@ -244,21 +270,28 @@ def _capture_xprof_trace_batch(
     except Exception as exc:
         print(f"  [WARN] TpuProfilerConfig unavailable ({exc}); profiling with defaults")
 
-    decode_cu_q = list(range(len(tokens) + 1))
+    batch_size = len(tokens)
+    decode_cu_q = list(range(batch_size + 1))
+    rows = tuple(range(batch_size))
     with torch.profiler.profile(
         activities=activities,
         experimental_config=experimental_config,
         schedule=torch.profiler.schedule(wait=1, warmup=2, active=5, repeat=1),
         on_trace_ready=torch.profiler.tensorboard_trace_handler(str(profile_dir)),
     ) as prof:
-        cur = tokens
+        cur: list[int] | DeviceTokens = tokens
         for _ in range(8):
             step_logits = runner.forward_step_packed(
                 cache, cur, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
             )
-            cur = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
-            synchronize_device(runner.device)
+            if async_tokens:
+                cur = DeviceTokens(step_logits[0].argmax(dim=-1), rows)
+            else:
+                cur = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
+                synchronize_device(runner.device)
             prof.step()
+        if async_tokens:
+            synchronize_device(runner.device)
     print(f"  Saved XProf trace to {profile_dir}")
 
 
@@ -400,28 +433,59 @@ def main() -> int:
                 compiled_tokens = _greedy_generate(
                     runner, bench_prompt, samples[0]["max_new_tokens"]
                 )
+                # Verify async DeviceTokens produces identical greedy tokens to sync compile.
+                a_cache, a_logits0 = runner.prefill(p_ids)
+                a_dev = DeviceTokens(a_logits0.argmax().reshape(1), (0,))
+                a_recorded: list[torch.Tensor] = [a_dev.source]
+                for _ in range(samples[0]["max_new_tokens"] - 1):
+                    a_logits = runner.forward_step_packed(
+                        a_cache, a_dev, [0, 1], a_cache.seq_lens_list(), last_rows_only=True
+                    )
+                    a_dev = DeviceTokens(a_logits[0].argmax(dim=-1), (0,))
+                    a_recorded.append(a_dev.source)
+                synchronize_device(runner.device)
+                async_tokens = [int(t.item()) for t in a_recorded]
+                a_cache.free()
+                async_exact = async_tokens == compiled_tokens
                 print(
                     f"  [STATIC COMPILE PARITY vs eager {backend}] "
                     f"step0_cos={cos0:.7f}  step5_cos={cos5:.7f}  "
-                    f"greedy_tokens_identical={compiled_tokens == p_tokens}\n"
+                    f"greedy_tokens_identical={compiled_tokens == p_tokens}  "
+                    f"async_matches_sync={async_exact}\n"
                     f"    eager   ={p_tokens}\n"
-                    f"    compiled={compiled_tokens}"
+                    f"    compiled={compiled_tokens}\n"
+                    f"    async   ={async_tokens}"
                 )
-                all_ok &= cos0 > 0.99 and cos5 > 0.99
+                all_ok &= cos0 > 0.99 and cos5 > 0.99 and async_exact
 
                 for bsz in args.batch_sizes:
-                    trace_b = (
-                        (args.profile_dir / f"{backend}_static_b{bsz}")
-                        if args.profile_dir is not None
+                    trace_sync = (
+                        (args.profile_dir / f"{backend}_sync_b{bsz}")
+                        if args.profile_dir is not None and bsz in (1, 32)
                         else None
                     )
-                    b_metrics = _benchmark_batched_decode(
+                    sync_metrics = _benchmark_batched_decode(
                         runner,
                         bench_prompt,
                         batch_size=bsz,
                         warmup_steps=args.warmup_steps,
                         measure_steps=args.measure_steps,
-                        profile_dir=trace_b,
+                        profile_dir=trace_sync,
+                        async_tokens=False,
+                    )
+                    trace_async = (
+                        (args.profile_dir / f"{backend}_async_b{bsz}")
+                        if args.profile_dir is not None and bsz in (1, 8, 32)
+                        else None
+                    )
+                    async_metrics = _benchmark_batched_decode(
+                        runner,
+                        bench_prompt,
+                        batch_size=bsz,
+                        warmup_steps=args.warmup_steps,
+                        measure_steps=args.measure_steps,
+                        profile_dir=trace_async,
+                        async_tokens=True,
                     )
                     buckets = (
                         runner.tpu_compiled_decode.compiled_buckets
@@ -429,9 +493,15 @@ def main() -> int:
                         else ()
                     )
                     print(
-                        f"  [STATIC COMPILE b={bsz}] "
-                        f"step={b_metrics['decode_ms_per_step']:.2f} ms/step  "
-                        f"throughput={b_metrics['decode_tok_per_s']:.1f} tok/s  "
+                        f"  [STATIC SYNC  b={bsz:2d}] "
+                        f"step={sync_metrics['decode_ms_per_step']:.2f} ms/step  "
+                        f"throughput={sync_metrics['decode_tok_per_s']:.1f} tok/s  "
+                        f"buckets={buckets}"
+                    )
+                    print(
+                        f"  [STATIC ASYNC b={bsz:2d}] "
+                        f"step={async_metrics['decode_ms_per_step']:.2f} ms/step  "
+                        f"throughput={async_metrics['decode_tok_per_s']:.1f} tok/s  "
                         f"buckets={buckets}"
                     )
             else:

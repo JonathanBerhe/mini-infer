@@ -565,3 +565,125 @@ def test_tpu_compiled_decode_matches_eager_on_tiny_qwen2(monkeypatch: pytest.Mon
 
     # Both (batch=2, pages=2) and (batch=2, pages=4) buckets were exercised.
     assert tpu_decode.compiled_buckets == ((2, 2), (2, 4))
+
+
+def test_static_step_packs_tpu_metadata_into_single_flat_buffer() -> None:
+    """TPU static steps pack block_tables, seq_lens, and position_ids into `flat`."""
+    step_tpu = StaticStep.allocate(4, 4, 0, 32, torch.device("cpu"), max_pages=8)
+    assert step_tpu.block_tables is not None
+    assert step_tpu.seq_lens is not None
+    assert step_tpu.position_ids is not None
+    assert step_tpu.block_tables.untyped_storage().data_ptr() == (
+        step_tpu.flat.untyped_storage().data_ptr()
+    )
+    assert step_tpu.seq_lens.untyped_storage().data_ptr() == (
+        step_tpu.flat.untyped_storage().data_ptr()
+    )
+    assert step_tpu.position_ids.untyped_storage().data_ptr() == (
+        step_tpu.flat.untyped_storage().data_ptr()
+    )
+
+    # Default `max_pages=0` leaves the CUDA layout unchanged.
+    step_cuda = StaticStep.allocate(4, 4, 0, 32, torch.device("cpu"))
+    assert step_cuda.block_tables is None
+    assert step_cuda.seq_lens is None
+    assert step_cuda.position_ids is None
+
+
+def test_tpu_compiled_decode_device_tokens_matches_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DeviceTokens replay matches synchronous Sequence[int] replay for full and padded batches."""
+    pytest.importorskip("jax")
+    from mini_infer.backends.tpu import torchtpu_ops
+    from mini_infer.engine.device_tokens import DeviceTokens
+    from mini_infer.models.qwen.qwen2 import Qwen2Config, Qwen2ForCausalLM
+
+    torch.manual_seed(321)
+    cfg = Qwen2Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        tie_word_embeddings=True,
+    )
+    model = Qwen2ForCausalLM(cfg).eval()
+    monkeypatch.setattr("mini_infer.cache.packed_attention.is_tpu_device", lambda _d: True)
+    monkeypatch.setattr(
+        "mini_infer.cache.packed_attention.supports_torchtpu_pallas_ops", lambda _d=None: True
+    )
+    monkeypatch.setattr(torchtpu_ops, "_REGISTERED_OPS", _make_interpret_pallas_ops())
+
+    for active, buckets in [(2, (2,)), (1, (2,))]:
+        pool_sync = BlockPool(
+            num_blocks=32,
+            block_size=4,
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=8,
+            dtype=torch.float32,
+            device="cpu",
+            attention_backend="tpu_pallas",
+            kv_layout="heads_first",
+        )
+        pool_async = BlockPool(
+            num_blocks=32,
+            block_size=4,
+            num_layers=2,
+            num_kv_heads=2,
+            head_dim=8,
+            dtype=torch.float32,
+            device="cpu",
+            attention_backend="tpu_pallas",
+            kv_layout="heads_first",
+        )
+        dec_sync = TpuCompiledDecode(
+            model,
+            pool_sync,
+            "cpu",
+            batch_buckets=buckets,
+            page_buckets=(4,),
+            compile_backend=None,
+            validate_device=False,
+        )
+        dec_async = TpuCompiledDecode(
+            model,
+            pool_async,
+            "cpu",
+            batch_buckets=buckets,
+            page_buckets=(4,),
+            compile_backend=None,
+            validate_device=False,
+        )
+        cache_sync = PagedKVCache(pool_sync)
+        cache_async = PagedKVCache(pool_async)
+        for _ in range(active):
+            cache_sync.add_request_slot()
+            cache_async.add_request_slot()
+
+        prompt_ids = [1, 2, 3]
+        packed = torch.tensor([prompt_ids * active], dtype=torch.long)
+        pos = torch.tensor([[0, 1, 2] * active], dtype=torch.long)
+        cu = torch.tensor([i * 3 for i in range(active + 1)], dtype=torch.int32)
+        with torch.inference_mode():
+            lg_sync = model(
+                input_ids=packed, position_ids=pos, past_key_values=cache_sync, cu_seqlens_q=cu
+            )
+            lg_async = model(
+                input_ids=packed, position_ids=pos, past_key_values=cache_async, cu_seqlens_q=cu
+            )
+
+        last_rows = [i * 3 + 2 for i in range(active)]
+        toks_sync = [int(t) for t in lg_sync[0, last_rows].argmax(dim=-1).tolist()]
+        dev_toks = DeviceTokens(lg_async[0, last_rows].argmax(dim=-1), tuple(range(active)))
+
+        for step_idx in range(4):
+            positions = [3 + step_idx] * active
+            out_sync = dec_sync.replay(cache_sync, toks_sync, positions)
+            out_async = dec_async.replay(cache_async, dev_toks, positions)
+            torch.testing.assert_close(out_async, out_sync, rtol=1e-5, atol=1e-5)
+            toks_sync = [int(t) for t in out_sync[0].argmax(dim=-1).tolist()]
+            dev_toks = DeviceTokens(out_async[0].argmax(dim=-1), tuple(range(active)))
