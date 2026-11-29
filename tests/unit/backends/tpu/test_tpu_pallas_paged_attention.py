@@ -183,6 +183,63 @@ def test_grouped_query_attention():
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
 
 
+def test_gqa_non_power_of_two_group_with_padded_pages():
+    # Qwen2.5-0.5B uses 14 query heads and 2 KV heads (7:1 grouping) with static
+    # page buckets wider than the active context length.
+    q, k_pages, v_pages, block_tables, _ = _make_case(
+        num_seqs=4,
+        num_heads=14,
+        num_kv_heads=2,
+        head_dim=64,
+        page_size=16,
+        max_pages=16,
+        seed=17,
+        shuffle_pages=True,
+    )
+    lengths = np.array([1, 16, 40, 256], dtype=np.int32)
+    got, ref = _run((q, k_pages, v_pages, block_tables, lengths))
+    assert _cosine(got, ref) > 0.9999
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_zero_length_padded_slot_outputs_zeros():
+    # Inactive batch slots with length 0 must output finite zeros while active
+    # slots in the same batch match the reference.
+    q, k_pages, v_pages, block_tables, lengths = _make_case(
+        num_seqs=3,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        page_size=8,
+        max_pages=6,
+        seed=23,
+    )
+    lengths = np.array([19, 0, 5], dtype=np.int32)
+    got = np.asarray(
+        pallas_paged_attention(
+            jnp.asarray(q),
+            jnp.asarray(k_pages),
+            jnp.asarray(v_pages),
+            jnp.asarray(block_tables),
+            jnp.asarray(lengths),
+            interpret=True,
+        )
+    )
+    assert np.all(np.isfinite(got))
+    np.testing.assert_array_equal(got[1], np.zeros_like(got[1]))
+    scale = 1.0 / (q.shape[-1] ** 0.5)
+    for idx in (0, 2):
+        ref_i = _reference(
+            q[idx : idx + 1],
+            k_pages,
+            v_pages,
+            block_tables[idx : idx + 1],
+            lengths[idx : idx + 1],
+            scale,
+        )
+        np.testing.assert_allclose(got[idx : idx + 1], ref_i, rtol=1e-4, atol=1e-4)
+
+
 def test_rejects_indivisible_head_grouping():
     # num_heads must be a multiple of num_kv_heads; 3 is not a multiple of 2.
     q = jnp.zeros((2, 3, 16), dtype=jnp.float32)  # 3 query heads

@@ -70,8 +70,7 @@ class _CompiledBucket:
     """Persistent static buffers and compiled forward for one `(batch, max_pages)` bucket."""
 
     step: StaticStep
-    input_ids: torch.Tensor
-    position_ids: torch.Tensor
+    dev_inputs: torch.Tensor
     host_inputs: torch.Tensor
     exec_cache: PagedKVCache
     compiled_fn: Callable[..., torch.Tensor]
@@ -184,8 +183,7 @@ class TpuCompiledDecode:
             self._device,
             max_pages=pages,
         )
-        input_ids = torch.zeros(1, batch, dtype=torch.long, device=self._device)
-        position_ids = torch.zeros(1, batch, dtype=torch.long, device=self._device)
+        dev_inputs = torch.zeros(2, batch, dtype=torch.long, device=self._device)
         host_inputs = torch.zeros(2, batch, dtype=torch.long)
 
         # Persistent execution cache handle bound to `step` so TorchDynamo sees
@@ -202,8 +200,7 @@ class TpuCompiledDecode:
         )
 
         def _forward_fn(
-            in_ids: torch.Tensor,
-            pos_ids: torch.Tensor,
+            packed_inputs: torch.Tensor,
             qo_indptr: torch.Tensor,
             _write_block_ids: torch.Tensor,
             _write_slots: torch.Tensor,
@@ -212,8 +209,8 @@ class TpuCompiledDecode:
             *_kv_pool_tensors: torch.Tensor,
         ) -> torch.Tensor:
             logits: torch.Tensor = model(
-                input_ids=in_ids,
-                position_ids=pos_ids,
+                input_ids=packed_inputs[0:1],
+                position_ids=packed_inputs[1:2],
                 past_key_values=exec_cache,
                 cu_seqlens_q=qo_indptr,
             )
@@ -230,8 +227,7 @@ class TpuCompiledDecode:
 
         entry = _CompiledBucket(
             step=step,
-            input_ids=input_ids,
-            position_ids=position_ids,
+            dev_inputs=dev_inputs,
             host_inputs=host_inputs,
             exec_cache=exec_cache,
             compiled_fn=lambda *args: compiled(*args, *kv_tensors),
@@ -262,12 +258,12 @@ class TpuCompiledDecode:
         with record_function("tpu_decode.inputs"):
             entry.host_inputs.zero_()
             entry.host_inputs[1, :active] = torch.tensor(positions, dtype=torch.long)
-            entry.position_ids.copy_(entry.host_inputs[1].unsqueeze(0))
             if isinstance(token_ids, DeviceTokens):
-                entry.input_ids[0, :active].copy_(token_ids.gather())
+                entry.dev_inputs[1].copy_(entry.host_inputs[1])
+                entry.dev_inputs[0, :active].copy_(token_ids.gather())
             else:
                 entry.host_inputs[0, :active] = torch.tensor(token_ids, dtype=torch.long)
-                entry.input_ids.copy_(entry.host_inputs[0].unsqueeze(0))
+                entry.dev_inputs.copy_(entry.host_inputs)
 
         assert step.block_tables is not None and step.seq_lens is not None
         with torch.inference_mode():
@@ -278,15 +274,14 @@ class TpuCompiledDecode:
                 entry.exec_cache._step_cu_seqlens_q_list = step.cu_seqlens_q
                 with record_function("tpu_decode.forward"):
                     logits = entry.compiled_fn(
-                        entry.input_ids,
-                        entry.position_ids,
+                        entry.dev_inputs,
                         step.qo_indptr,
                         step.write_block_ids,
                         step.write_slots,
                         step.block_tables,
                         step.seq_lens,
                     )
-                out = logits[:, :active].clone()
+                out = logits if active == batch else logits[:, :active]
             except BaseException:
                 cache.end_static_step(publish=False)
                 raise

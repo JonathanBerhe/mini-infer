@@ -125,11 +125,11 @@ if _JAX_AVAILABLE:
         # kv head. q_per_kv == 1 is plain multi-head attention.
         q_per_kv = num_heads // num_kv_heads
 
-        # Grid outer -> inner: (sequence, head, page). The page axis is INNER so
-        # successive sequential grid steps are successive online-softmax
-        # iterations over one (sequence, head); scratch is reset on the first
-        # page and finalised on the last.
-        grid = (num_seqs, num_heads, max_pages)
+        # Grid outer -> inner: (sequence, kv_head, page). Grouping the q_per_kv
+        # query heads that share one KV head cuts grid steps and HBM KV reads by
+        # q_per_kv. The page axis stays INNER so successive sequential steps fold
+        # online softmax in VMEM scratch for one (sequence, kv_head) group.
+        grid = (num_seqs, num_kv_heads, max_pages)
 
         def kernel(
             block_tables_ref: Any,
@@ -154,64 +154,81 @@ if _JAX_AVAILABLE:
                 acc_scratch[...] = jnp.zeros_like(acc_scratch)
 
             length = lengths_ref[seq_index]  # scalar context length for this seq
-            # Blocks carry singleton sequence/head axes; reshape to 2D tiles so
-            # the recurrence reads cleanly.
-            q_vec = q_ref[...].reshape(1, head_dim)  # (1, head_dim)
-            k = k_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
-            v = v_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
 
-            scores = jax.lax.dot_general(
-                q_vec,
-                k,
-                (((1,), (1,)), ((), ())),  # contract head_dim
-                preferred_element_type=jnp.float32,
-            )
-            scores = scores * scale  # (1, page_size)
+            # Skip padded pages beyond the sequence's active context. Combined
+            # with clamped KV index maps, trailing bucket slots avoid both HBM
+            # DMA transfers and MXU/VPU compute.
+            @pl.when(page_index * page_size < length)  # type: ignore[untyped-decorator]
+            def _compute() -> None:
+                q_mat = q_ref[...].reshape(q_per_kv, head_dim)  # (q_per_kv, head_dim)
+                k = k_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
+                v = v_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
 
-            # Ragged mask: absolute key positions for this page, valid < length.
-            positions = page_index * page_size + jax.lax.broadcasted_iota(
-                jnp.int32, (1, page_size), 1
-            )
-            scores = jnp.where(positions < length, scores, _MASK_NEG)
+                scores = jax.lax.dot_general(
+                    q_mat,
+                    k,
+                    (((1,), (1,)), ((), ())),  # contract head_dim
+                    preferred_element_type=jnp.float32,
+                )
+                scores = scores * scale  # (q_per_kv, page_size)
 
-            # Online-softmax fold (single query row). Same recurrence as M1.
-            m_prev = m_scratch[...]  # (1, 1)
-            l_prev = l_scratch[...]  # (1, 1)
-            acc_prev = acc_scratch[...]  # (1, head_dim)
+                # Ragged mask: absolute key positions for this page, valid < length.
+                positions = page_index * page_size + jax.lax.broadcasted_iota(
+                    jnp.int32, (q_per_kv, page_size), 1
+                )
+                scores = jnp.where(positions < length, scores, _MASK_NEG)
 
-            m_cur = jnp.max(scores, axis=-1, keepdims=True)  # (1, 1)
-            m_new = jnp.maximum(m_prev, m_cur)
-            p = jnp.exp(scores - m_new)  # (1, page_size)
-            correction = jnp.exp(m_prev - m_new)  # (1, 1)
-            l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
-            acc_new = correction * acc_prev + jax.lax.dot_general(
-                p.astype(v.dtype),
-                v,
-                (((1,), (0,)), ((), ())),  # contract page_size
-                preferred_element_type=jnp.float32,
-            )
+                # Online-softmax fold for all q_per_kv heads in this KV group.
+                m_prev = m_scratch[...]  # (q_per_kv, 1)
+                l_prev = l_scratch[...]  # (q_per_kv, 1)
+                acc_prev = acc_scratch[...]  # (q_per_kv, head_dim)
 
-            m_scratch[...] = m_new
-            l_scratch[...] = l_new
-            acc_scratch[...] = acc_new
+                m_cur = jnp.max(scores, axis=-1, keepdims=True)  # (q_per_kv, 1)
+                m_new = jnp.maximum(m_prev, m_cur)
+                p = jnp.exp(scores - m_new)  # (q_per_kv, page_size)
+                correction = jnp.exp(m_prev - m_new)  # (q_per_kv, 1)
+                l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
+                acc_new = correction * acc_prev + jax.lax.dot_general(
+                    p.astype(v.dtype),
+                    v,
+                    (((1,), (0,)), ((), ())),  # contract page_size
+                    preferred_element_type=jnp.float32,
+                )
+
+                m_scratch[...] = m_new
+                l_scratch[...] = l_new
+                acc_scratch[...] = acc_new
 
             @pl.when(page_index == num_page_steps - 1)  # type: ignore[untyped-decorator]
             def _finalize() -> None:
+                l_final = l_scratch[...]
+                # Sequences with length == 0 accumulate nothing; divide by 1 so
+                # inactive batch slots finalize to zeros instead of NaN.
+                safe_l = jnp.where(l_final > 0.0, l_final, 1.0)
                 out_ref[...] = (
-                    (acc_scratch[...] / l_scratch[...]).reshape(out_ref.shape).astype(out_ref.dtype)
+                    (acc_scratch[...] / safe_l).reshape(out_ref.shape).astype(out_ref.dtype)
                 )
 
         # index_maps receive the grid indices followed by the scalar-prefetch
-        # arrays (block table, lengths). The KV specs read block_tables to fetch
-        # the physical page for this (sequence, page): this is the paged gather.
-        # q carries a singleton third axis so its block's last two dims equal
-        # the array's (the TPU tiling rule above).
-        q_spec = pl.BlockSpec((1, 1, 1, head_dim), lambda s, h, p, bt, ln: (s, h, 0, 0))
-        out_spec = pl.BlockSpec((1, 1, 1, head_dim), lambda s, h, p, bt, ln: (s, h, 0, 0))
+        # arrays (block table, lengths). Reshape q into (num_seqs, num_kv_heads,
+        # q_per_kv, head_dim) so every block's last two dims equal the array's
+        # last two dims (satisfying the TPU tiling rule for any q_per_kv).
+        # Clamp trailing page indices to the sequence's last active page so
+        # Mosaic sees identical coordinates and skips redundant HBM DMA loads.
+        def _kv_index_map(s: Any, kv_h: Any, p: Any, bt: Any, ln: Any) -> tuple[Any, Any, int, int]:
+            last_page = jnp.maximum(ln[s] - 1, 0) // page_size
+            safe_p = jnp.minimum(p, last_page)
+            return (kv_h, bt[s, safe_p], 0, 0)
+
+        q_spec = pl.BlockSpec(
+            (1, 1, q_per_kv, head_dim), lambda s, kv_h, p, bt, ln: (s, kv_h, 0, 0)
+        )
+        out_spec = pl.BlockSpec(
+            (1, 1, q_per_kv, head_dim), lambda s, kv_h, p, bt, ln: (s, kv_h, 0, 0)
+        )
         kv_block = (1, 1, page_size, head_dim)
-        # The kv head for query head h is h // q_per_kv (grouped-query mapping).
-        k_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln: (h // q_per_kv, bt[s, p], 0, 0))
-        v_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln: (h // q_per_kv, bt[s, p], 0, 0))
+        k_spec = pl.BlockSpec(kv_block, _kv_index_map)
+        v_spec = pl.BlockSpec(kv_block, _kv_index_map)
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,  # block_tables, lengths
@@ -219,20 +236,23 @@ if _JAX_AVAILABLE:
             in_specs=[q_spec, k_spec, v_spec],
             out_specs=out_spec,
             scratch_shapes=[
-                pltpu.VMEM((1, 1), jnp.float32),
-                pltpu.VMEM((1, 1), jnp.float32),
-                pltpu.VMEM((1, head_dim), jnp.float32),
+                pltpu.VMEM((q_per_kv, 1), jnp.float32),
+                pltpu.VMEM((q_per_kv, 1), jnp.float32),
+                pltpu.VMEM((q_per_kv, head_dim), jnp.float32),
             ],
         )
 
-        q4 = q[:, :, None, :]  # singleton axis so the block equals the array's last two dims
+        q4 = q.reshape(num_seqs, num_kv_heads, q_per_kv, head_dim)
         result: Array = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
             out_shape=jax.ShapeDtypeStruct(q4.shape, q.dtype),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel", "arbitrary"),
+            ),
             interpret=interpret,
         )(block_tables, lengths, q4, k_pages, v_pages)
-        return result[:, :, 0, :]
+        return result.reshape(num_seqs, num_heads, head_dim)
 
     def pallas_paged_attention(
         q: Array,

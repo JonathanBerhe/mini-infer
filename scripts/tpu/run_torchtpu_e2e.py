@@ -189,18 +189,25 @@ def _benchmark_batched_decode(
 
     cu_q = [i * len(prompt_ids) for i in range(batch_size + 1)]
     packed_prompt = prompt_ids * batch_size
-    logits_list = runner.forward_step(cache, packed_prompt, cu_q, [0] * batch_size)
-    tokens = [int(torch.argmax(lg).item()) for lg in logits_list]
+    prefill_logits = runner.forward_step_packed(
+        cache, packed_prompt, cu_q, [0] * batch_size, last_rows_only=True
+    )
+    tokens: list[int] = [int(t) for t in prefill_logits[0].argmax(dim=-1).tolist()]
+    decode_cu_q = list(range(batch_size + 1))
 
     for _ in range(warmup_steps):
-        cache, logits_list = runner.decode_batch(cache, tokens)
-        tokens = [int(torch.argmax(lg).item()) for lg in logits_list]
+        step_logits = runner.forward_step_packed(
+            cache, tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+        )
+        tokens = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
     synchronize_device(device)
 
     t0 = time.perf_counter()
     for _ in range(measure_steps):
-        cache, logits_list = runner.decode_batch(cache, tokens)
-        tokens = [int(torch.argmax(lg).item()) for lg in logits_list]
+        step_logits = runner.forward_step_packed(
+            cache, tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+        )
+        tokens = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
     synchronize_device(device)
     total_ms = (time.perf_counter() - t0) * 1e3
     ms_per_step = total_ms / measure_steps
@@ -237,6 +244,7 @@ def _capture_xprof_trace_batch(
     except Exception as exc:
         print(f"  [WARN] TpuProfilerConfig unavailable ({exc}); profiling with defaults")
 
+    decode_cu_q = list(range(len(tokens) + 1))
     with torch.profiler.profile(
         activities=activities,
         experimental_config=experimental_config,
@@ -245,8 +253,10 @@ def _capture_xprof_trace_batch(
     ) as prof:
         cur = tokens
         for _ in range(8):
-            cache, logits_list = runner.decode_batch(cache, cur)
-            cur = [int(torch.argmax(lg).item()) for lg in logits_list]
+            step_logits = runner.forward_step_packed(
+                cache, cur, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            cur = [int(t) for t in step_logits[0].argmax(dim=-1).tolist()]
             synchronize_device(runner.device)
             prof.step()
     print(f"  Saved XProf trace to {profile_dir}")
@@ -257,7 +267,7 @@ def main() -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--backends", nargs="+", default=["torch", "tpu_pallas"])
     parser.add_argument("--compile", action="store_true", help="Also benchmark static TPU compile")
-    parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 8])
+    parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 8, 16, 32])
     parser.add_argument("--warmup-steps", type=int, default=4)
     parser.add_argument("--measure-steps", type=int, default=32)
     parser.add_argument("--profile-dir", type=Path, default=None)
@@ -307,7 +317,7 @@ def main() -> int:
             args.model,
             device="tpu",
             attention_backend=backend,
-            num_blocks=256,
+            num_blocks=512,
             block_size=16,
         )
         print(
