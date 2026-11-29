@@ -699,3 +699,41 @@ def test_tpu_compiled_decode_device_tokens_matches_sync(monkeypatch: pytest.Monk
             torch.testing.assert_close(out_async, out_sync, rtol=1e-5, atol=1e-5)
             toks_sync = [int(t) for t in out_sync[0].argmax(dim=-1).tolist()]
             dev_toks = DeviceTokens(out_async[0].argmax(dim=-1), tuple(range(active)))
+
+
+def test_model_runner_shards_kv_heads_under_tp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under TP (world_size > 1), ModelRunner builds BlockPool with local KV heads."""
+    from mini_infer.engine.model_runner import ModelRunner
+    from mini_infer.models.base import KVCacheDims
+
+    class _FakeTPModel:
+        def __init__(self) -> None:
+            self.kv_cache_dims = KVCacheDims(num_layers=2, num_kv_heads=4, head_dim=16)
+
+        def required_attention_backend(self) -> None:
+            return None
+
+        def per_layer_attention(self) -> list[str]:
+            return ["full", "full"]
+
+        def per_layer_kv_shape(self) -> None:
+            return None
+
+        def per_layer_streams(self) -> None:
+            return None
+
+    monkeypatch.setattr("mini_infer.engine.model_runner.Tokenizer.from_pretrained", lambda _n: None)
+    monkeypatch.setattr(
+        "mini_infer.engine.model_runner.load_model", lambda _n, **_kw: _FakeTPModel()
+    )
+    monkeypatch.setattr("mini_infer.engine.model_runner.get_world_size", lambda: 4)
+
+    runner = ModelRunner.from_pretrained(
+        "fake-7b",
+        device="cpu",
+        dtype=torch.float32,
+        num_blocks=8,
+        block_size=4,
+        attention_backend="torch",
+    )
+    assert runner.block_pool.num_kv_heads == 1

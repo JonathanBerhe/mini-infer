@@ -17,6 +17,8 @@ set -euo pipefail
 PROJECT="${PROJECT:-mini-infer}"
 ACCEL="${ACCEL:-v5litepod-1}"
 SPOT="${SPOT:-1}"
+NPROC="${NPROC:-1}"
+SCRIPT="${SCRIPT:-scripts/tpu/run_torchtpu_e2e.py}"
 TIMEOUT_SEC="${TIMEOUT_SEC:-1200}"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 VM_NAME="mini-infer-tpu-${RUN_ID}"
@@ -28,7 +30,7 @@ if [[ -n "${ZONE:-}" ]]; then
 elif [[ "$ACCEL" == v6e-* ]]; then
   ZONES=(europe-west4-a us-east1-d us-central1-a us-east5-b)
 else
-  ZONES=(europe-west4-b europe-west4-a us-central1-a us-west1-c)
+  ZONES=(us-west4-a us-south1-a europe-west4-b europe-west4-a us-central1-a us-west1-c)
 fi
 
 if [[ -z "${RUNTIME:-}" ]]; then
@@ -117,7 +119,16 @@ gcloud compute tpus tpu-vm ssh "$VM_NAME" \
     uv pip install jax transformers fastapi uvicorn pydantic safetensors huggingface_hub
     uv pip install --no-deps -e .
     set +e
-    python scripts/tpu/run_torchtpu_e2e.py --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}
+    if [[ ${NPROC} -gt 1 ]]; then
+      python -m torch.tpu.distributed > /tmp/tpu_dist_env.sh || true
+      cat /tmp/tpu_dist_env.sh
+      set -a
+      source /tmp/tpu_dist_env.sh || true
+      set +a
+      torchrun --nproc_per_node=${NPROC} ${SCRIPT} --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}
+    else
+      python ${SCRIPT} --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}
+    fi
     RUN_STATUS=\$?
     set -e
     if [[ -d /tmp/plugins/profile ]]; then

@@ -15,6 +15,7 @@ This report records end-to-end `ModelRunner` runs on real TPU hardware through T
 3. Phase 4 Pallas kernel tuning: GQA head grouping (`grid = (num_seqs, num_kv_heads, max_pages)`), empty-page skipping, parallel `dimension_semantics`, one coalesced input copy, and batched `argmax`.
 4. Phase 5 host-pipeline tuning: packing `block_tables`, `seq_lens`, and `position_ids` into `StaticStep.flat` (one H2D copy per step) plus zero-copy async `DeviceTokens` sampling on TPU.
 5. Phase 6 non-blocking H2D pipelining: `non_blocking=True` on TPU copies with a 4-slot host `staging_ring` in `StaticStep` so CPU step preparation overlaps TPU execution completely.
+6. Phase 7 multi-chip tensor parallelism: `TP=4` on `Qwen/Qwen2.5-7B-Instruct` across `v5litepod-4` with `tpu_dist`, sharded KV heads, CPU-staged weight slicing, `tpu_pallas`, and `TpuCompiledDecode`.
 
 ## Phase 2 baseline results (batch size 1, 6D KV pool)
 
@@ -96,6 +97,25 @@ Five conclusions follow from the traces:
 4. In Phase 5, `step.flat.copy_(staging, non_blocking=False)` issued `TransferToDevice` in `0.15 ms` and then blocked until the prior step finished (`4.59 ms` at `b=32`). That wait left a `1.71 ms` TPU idle gap on every step.
 5. In Phase 6, `non_blocking=True` with a 4-slot `staging_ring` dropped CPU enqueue time to `1.53` to `1.64 ms/step`, hidden behind TPU compute. The inter-step TPU gap fell from `1.71 ms` to `0.04 ms` (just `tt_jit_argmax`). That reached `98.4%` to `99.1%` TPU duty cycle and `7,338.7 tok/s` at `b=32` on one Spot TPU v5e chip.
 
+## Phase 7 multi-chip TP=4 results on Spot TPU v5e-4 (`Qwen/Qwen2.5-7B-Instruct`)
+
+Phase 7 ran `Qwen/Qwen2.5-7B-Instruct` (`bfloat16`, 15.2 GB, 28 layers, `head_dim=128`) across 4 TPU v5e chips (`v5litepod-4` in `us-south1-a`, `2x2` ICI mesh). `torchrun --nproc_per_node=4 scripts/tpu/run_torchtpu_tp_e2e.py` gave each chip `1` KV head, `7` Q heads, and `3.8 GB` of weights. Model loading across all four ranks finished in `18.0 s`.
+
+| Mode (`TP=4`, `Qwen/Qwen2.5-7B-Instruct`, `v5litepod-4`) | Batch size | Step latency (ms) | Throughput (tok/s) | TPU ops time (ms/step) | Pallas `_decode_fn` (ms/step) | 57 ICI `all_reduce` ops (ms/step) |
+|---|---|---|---|---|---|---|
+| Sync `TpuCompiledDecode` | 1 | 15.42 | 64.8 | n/a | n/a | n/a |
+| Async `DeviceTokens` | 1 | 14.31 | 69.9 | 6.04 | 0.05 (`1.9 us/L`) | 0.28 (`4.8 us/call`) |
+| Sync `TpuCompiledDecode` | 8 | 15.90 | 503.3 | n/a | n/a | n/a |
+| Async `DeviceTokens` | 8 | 13.44 | 595.4 | 6.00 | 0.41 (`14.5 us/L`) | 0.37 (`6.5 us/call`) |
+| Sync `TpuCompiledDecode` | 16 | 15.90 | 1,006.4 | n/a | n/a | n/a |
+| Async `DeviceTokens` | 16 | 13.78 | 1,161.2 | n/a | n/a | n/a |
+| Sync `TpuCompiledDecode` | 32 | 15.48 | 2,067.4 | n/a | n/a | n/a |
+| Async `DeviceTokens` | 32 | 14.21 | 2,251.2 | 7.80 | 1.60 (`57.1 us/L`) | 0.61 (`10.6 us/call`) |
+
+All four ranks agreed on eager greedy outputs (`ranks_agree=True`). Static compiled logits matched eager at cosine `0.9998381` on step 0 and `0.9999557` on step 5. Async `DeviceTokens` matched synchronous compiled decode across all 16 greedy tokens (`async_matches_sync=True`). Overall status: `ALL PASS`.
+
+Rank-0 XProf traces show that TPU compute takes only `6.04 ms/step` at `b=1` and `7.80 ms/step` at `b=32`. All 57 ICI `all_reduce` ops take only `0.28 ms/step` at `b=1` (`4.8 us` per collective) and `0.61 ms/step` at `b=32` (`10.6 us` per collective). However, `dist.all_reduce` and `dist.all_gather` in `src/mini_infer/distributed/comm.py` cause 58 TorchDynamo graph breaks per step. Those breaks split the 28-layer forward into `148` XLA modules instead of `3`.
+
 ## Hardware compatibility notes
 
 1. `torch.tpu.is_available()` is an internal PrivateUse1 hook in `torch-tpu==0.3.0` and raises `RuntimeError`. `src/mini_infer/device.py` uses `torch.accelerator.is_available()` and `torch.accelerator.synchronize()` first.
@@ -104,5 +124,5 @@ Five conclusions follow from the traces:
 
 ## Next optimization steps
 
-1. Re-run Phase 6 on TPU v6e once capacity opens to record `99%` duty-cycle throughput on v6e (`1.6 TB/s` HBM).
-2. Add a multi-chip `tpu_dist` tensor-parallel smoke test for larger models (such as 7B or 14B) on `v6e-4` or `v5litepod-4`.
+1. Route `all_reduce_sum` and `all_gather_along_dim` in `src/mini_infer/distributed/comm.py` through `torch.distributed._functional_collectives` when compiling. Removing the 58 graph breaks collapses `TP=4` `Qwen2.5-7B` from `148` XLA modules back to `3`. That cuts step time from `14.2 ms` toward `8 ms` (`4,000 tok/s` at `b=32`).
+2. Re-run Phase 6 on TPU v6e once capacity opens to record `99%` duty-cycle throughput on v6e (`1.6 TB/s` HBM).

@@ -10,6 +10,7 @@ from mini_infer.cache.packed_attention import effective_attention_backend
 from mini_infer.cache.paged_kv_cache import PagedKVCache
 from mini_infer.cache.prefix_cache import PrefixCache
 from mini_infer.device import is_cuda_device, is_tpu_device, tpu_is_available
+from mini_infer.distributed.group import get_world_size
 from mini_infer.engine.device_tokens import DeviceTokens
 from mini_infer.engine.paged_decode_graph import DEFAULT_BUCKETS, PagedDecodeGraph
 from mini_infer.engine.paged_prefill_graph import (
@@ -162,11 +163,26 @@ class ModelRunner:
             )
         prefix_cache_obj = PrefixCache(block_size=block_size) if prefix_cache else None
         kv_layout = "heads_first" if effective_backend == "tpu_pallas" else "nhd"
+        world_size = get_world_size()
+        if world_size > 1 and dims.num_kv_heads > 1:
+            if dims.num_kv_heads % world_size != 0:
+                raise ValueError(
+                    f"num_kv_heads={dims.num_kv_heads} is not divisible by world_size={world_size}"
+                )
+            local_kv_heads = dims.num_kv_heads // world_size
+        else:
+            local_kv_heads = dims.num_kv_heads
+        raw_layer_kv_shape = model.per_layer_kv_shape()
+        layer_kv_shape = (
+            [(h // world_size if world_size > 1 and h > 1 else h, d) for h, d in raw_layer_kv_shape]
+            if raw_layer_kv_shape is not None
+            else None
+        )
         block_pool = BlockPool(
             num_blocks=num_blocks,
             block_size=block_size,
             num_layers=dims.num_layers,
-            num_kv_heads=dims.num_kv_heads,
+            num_kv_heads=local_kv_heads,
             head_dim=dims.head_dim,
             dtype=actual_dtype,
             device=resolved,
@@ -175,7 +191,7 @@ class ModelRunner:
             attention_backend=attention_backend,
             kv_layout=kv_layout,
             layer_attention=model.per_layer_attention(),
-            layer_kv_shape=model.per_layer_kv_shape(),
+            layer_kv_shape=layer_kv_shape,
             layer_streams=model.per_layer_streams(),
         )
 
