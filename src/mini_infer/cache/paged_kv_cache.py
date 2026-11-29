@@ -11,7 +11,7 @@ from mini_infer.cache.turbo_kernel import (
     fused_materialize_packed_kv,
     supports_fused_kernel,
 )
-from mini_infer.device import is_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device
 
 
 @dataclasses.dataclass
@@ -73,6 +73,32 @@ class StaticStep:
     host_block_tables: torch.Tensor | None = None
     host_seq_lens: torch.Tensor | None = None
     host_position_ids: torch.Tensor | None = None
+    # Host staging ring for non-blocking TPU H2D transfers so pipelined steps
+    # never overwrite a host staging buffer while DMA is still reading it.
+    staging_ring: tuple[torch.Tensor, ...] = ()
+    staging_idx: int = 0
+
+    def rotate_staging(self) -> None:
+        """Switch `staging` and its host views to the next ring buffer on TPU."""
+        if len(self.staging_ring) <= 1:
+            return
+        self.staging_idx = (self.staging_idx + 1) % len(self.staging_ring)
+        buf = self.staging_ring[self.staging_idx]
+        qo_end = 2 * self.rows + self.slots + 1
+        indptr_end = qo_end + self.slots + 1
+        indices_end = indptr_end + self.capacity
+        last_page_end = indices_end + self.slots
+        self.staging = buf
+        self.host_qo_indptr = buf[2 * self.rows : qo_end]
+        self.host_indptr = buf[qo_end:indptr_end]
+        self.host_last_page_len = buf[indices_end:last_page_end]
+        if self.max_pages > 0:
+            bt_end = last_page_end + self.slots * self.max_pages
+            sl_end = bt_end + self.slots
+            pos_end = sl_end + self.rows
+            self.host_block_tables = buf[last_page_end:bt_end].view(self.slots, self.max_pages)
+            self.host_seq_lens = buf[bt_end:sl_end]
+            self.host_position_ids = buf[sl_end:pos_end].view(1, self.rows)
 
     @property
     def padded(self) -> bool:
@@ -117,6 +143,7 @@ class StaticStep:
         host_block_tables: torch.Tensor | None = None
         host_seq_lens: torch.Tensor | None = None
         host_position_ids: torch.Tensor | None = None
+        staging_ring: tuple[torch.Tensor, ...] = ()
         if max_pages > 0:
             host_block_tables = staging[last_page_end:bt_end].view(slots, max_pages)
             host_seq_lens = staging[bt_end:sl_end]
@@ -127,6 +154,7 @@ class StaticStep:
             block_tables = flat[last_page_end:bt_end].view(slots, max_pages)
             seq_lens = flat[bt_end:sl_end]
             position_ids = flat[sl_end:pos_end].view(1, rows)
+            staging_ring = (staging, staging.clone(), staging.clone(), staging.clone())
 
         return cls(
             rows=rows,
@@ -152,6 +180,7 @@ class StaticStep:
             host_block_tables=host_block_tables,
             host_seq_lens=host_seq_lens,
             host_position_ids=host_position_ids,
+            staging_ring=staging_ring,
         )
 
 
@@ -1252,7 +1281,7 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         start += step.capacity
         last_page_end = start + step.slots
         staging[start:last_page_end] = torch.tensor(last_page_lens, dtype=torch.int32)
-        non_blocking = is_cuda_device(step.flat.device)
+        non_blocking = is_cuda_device(step.flat.device) or is_tpu_device(step.flat.device)
         if step.max_pages > 0:
             max_pages = step.max_pages
             scratch = step.scratch_block

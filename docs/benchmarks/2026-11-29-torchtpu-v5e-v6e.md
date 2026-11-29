@@ -3,17 +3,18 @@
 Date: 2026-11-29
 Hardware: Spot GCP `v5litepod-1` (`us-west1-c`, runtime `v2-alpha-tpuv5-lite`) and Spot GCP `v6e-1` (`europe-west4-a`, runtime `v2-alpha-tpuv6e`)
 Software: `torch==2.15.0+cpu`, `torch-tpu==0.3.0`, `libtpu==0.0.53.2`, `jax==0.10.2`, `transformers==5.24.1`
-Model: `Qwen/Qwen2.5-0.5B-Instruct` (`bfloat16`, `block_size=16`, `num_blocks=256` in Phase 2/3, `512` in Phase 4/5)
+Model: `Qwen/Qwen2.5-0.5B-Instruct` (`bfloat16`, `block_size=16`, `num_blocks=256` in Phase 2/3, `512` in Phase 4/5/6)
 Runner: `scripts/tpu/run_torchtpu_e2e.py` via `scripts/tpu/gcp_run.sh`
 
 ## What this measures
 
-This report records end-to-end `ModelRunner` runs on real TPU hardware through TorchTPU (ADR-060). Every run executes the standard PyTorch `Qwen2ForCausalLM` model on `device="tpu"` with no JAX model rewrite. The runs track four optimization stages:
+This report records end-to-end `ModelRunner` runs on real TPU hardware through TorchTPU (ADR-060). Every run executes the standard PyTorch `Qwen2ForCausalLM` model on `device="tpu"` with no JAX model rewrite. The runs track five optimization stages:
 
 1. Phase 2 baseline: materialized PyTorch SDPA (`torch`) vs ADR-024 Pallas paged attention (`tpu_pallas`) over a 6D `"heads_first"` `BlockPool`.
 2. Phase 3 static bucketing: standalone per-layer 4D KV leaf tensors plus `TpuCompiledDecode` with fixed `(batch, max_pages)` buckets and `PagedKVCache.begin_static_step`.
 3. Phase 4 Pallas kernel tuning: GQA head grouping (`grid = (num_seqs, num_kv_heads, max_pages)`), empty-page skipping, parallel `dimension_semantics`, one coalesced input copy, and batched `argmax`.
 4. Phase 5 host-pipeline tuning: packing `block_tables`, `seq_lens`, and `position_ids` into `StaticStep.flat` (one H2D copy per step) plus zero-copy async `DeviceTokens` sampling on TPU.
+5. Phase 6 non-blocking H2D pipelining: `non_blocking=True` on TPU copies with a 4-slot host `staging_ring` in `StaticStep` so CPU step preparation overlaps TPU execution completely.
 
 ## Phase 2 baseline results (batch size 1, 6D KV pool)
 
@@ -55,29 +56,45 @@ Phase 3 added standalone per-layer 4D KV leaf tensors and `TpuCompiledDecode` st
 | Phase 5 async (`DeviceTokens`) | 16 | `(16, 16)` | 3.78 | 4,231.5 | 798.4x | 354 across 4 buckets (`99.7%` hits) |
 | Phase 5 async (`DeviceTokens`) | 32 | `(32, 16)` | 5.12 | 6,244.5 | 1,178.2x | 354 across 4 buckets (`99.7%` hits) |
 
-Static compiled decode matches eager `tpu_pallas` on TPU v6e at cosine `0.9999186` on step 0 and `0.9999426` on step 5. Async `DeviceTokens` decode matched synchronous static decode across all 16 greedy tokens (`async_matches_sync=True`). The Phase 5 run logged `num_compilations=354` across four buckets with `99.7%` cache hits (`143180` of `143534`), `num_unbounded_dynamic_hits=0`, and zero `torch._dynamo` recompile warnings. Overall status: `ALL PASS`.
+## Phase 6 non-blocking H2D pipelining results on TPU v5e
 
-## XProf trace analysis on TPU v6e
+Phase 6 switched TPU `StaticStep` copies to `non_blocking=True` backed by a 4-slot host `staging_ring`. Because all four `v6e-1` zones lacked capacity during this window, Phase 6 ran on Spot TPU v5e (`v5litepod-1` in `us-west1-c`, 819 GB/s HBM).
+
+| Stage (`tpu_pallas`, TPU v5e) | Batch size | Bucket `(batch, max_pages)` | Step latency (ms) | Throughput (tok/s) | Speedup vs Phase 2 v5e eager | TPU forward time (ms) |
+|---|---|---|---|---|---|---|
+| Phase 2 eager (6D pool) | 1 | dynamic | 227.68 | 4.4 | 1.0x | n/a |
+| Phase 6 eager (tuned Pallas) | 1 | dynamic | 88.82 | 11.3 | 2.6x | n/a |
+| Phase 6 sync | 1 | `(1, 16)` | 4.81 | 207.9 | 47.3x | 2.45 |
+| Phase 6 sync | 8 | `(8, 16)` | 4.59 | 1,744.5 | 396.5x | 2.46 |
+| Phase 6 sync | 16 | `(16, 16)` | 5.36 | 2,984.1 | 678.2x | n/a |
+| Phase 6 sync | 32 | `(32, 16)` | 6.54 | 4,889.3 | 1,111.2x | 4.63 |
+| Phase 6 async (`non_blocking=True`) | 1 | `(1, 16)` | 2.54 | 393.7 | 89.5x | 2.45 |
+| Phase 6 async (`non_blocking=True`) | 8 | `(8, 16)` | 2.46 | 3,253.6 | 739.5x | 2.46 |
+| Phase 6 async (`non_blocking=True`) | 16 | `(16, 16)` | 3.10 | 5,169.2 | 1,174.8x | n/a |
+| Phase 6 async (`non_blocking=True`) | 32 | `(32, 16)` | 4.36 | 7,338.7 | 1,667.9x | 4.63 |
+
+On TPU v5e, eager `tpu_pallas`, synchronous static decode, and async non-blocking `DeviceTokens` decode produced identical 16-token greedy outputs (`greedy_tokens_identical=True`, `async_matches_sync=True`). Static compiled logits matched eager at cosine `0.9997435` on step 0 and `0.9999335` on step 5. The run logged `num_compilations=354` across four buckets with `99.7%` cache hits (`143180` of `143534`), `num_unbounded_dynamic_hits=0`, and zero `torch._dynamo` recompile warnings. Overall status: `ALL PASS`.
+
+## XProf trace analysis
 
 `scripts/tpu/run_torchtpu_e2e.py` captured 5 steady-state decode steps with `torch.profiler` and `TpuProfilerConfig(host_tracer_level=2, device_tracer_level=1)`. `scripts/tpu/gcp_run.sh` downloaded both the Kineto JSON traces and the native XProf (the TPU performance profiler) `.xplane.pb` files before deleting each VM.
 
-| Metric (5 profiled decode steps on TPU v6e) | Phase 3 `(8, 16)` | Phase 4 `(8, 16)` | Phase 5 async `(1, 16)` | Phase 5 async `(8, 16)` | Phase 5 async `(32, 16)` |
+| Metric (5 profiled decode steps) | Phase 3 v6e `(8, 16)` | Phase 5 async v6e `(32, 16)` | Phase 6 async v5e `(1, 16)` | Phase 6 async v5e `(8, 16)` | Phase 6 async v5e `(32, 16)` |
 |---|---|---|---|---|---|
-| Profiled wall time per step (ms) | 24.24 | 4.89 | 2.99 | 3.18 | 5.02 |
-| PJRT launches per step | 10 | 3 | 3 | 3 | 3 |
-| Host `CopyTpuToCpu` syncs per step | 8 | 1 | 0 | 0 | 0 |
-| TPU XLA Modules time per step (ms) | 18.11 | 1.93 | 1.67 | 1.94 | 4.24 |
-| Pallas `_decode_fn` average per layer (us) | 714.5 | 31.2 | 6.7 | 31.2 | 123.6 |
-| `tpu_decode.inputs` host time (ms) | 0.51 | 0.27 | 0.06 | 0.06 | 0.06 |
-| `tpu_decode.forward` host launch (ms) | 1.22 | 0.88 | 0.84 | 0.85 | 0.97 |
+| Unprofiled step wall time (ms) | 23.54 | 5.12 | 2.54 | 2.46 | 4.36 |
+| TPU forward executable time (ms) | 17.99 | 4.10 | 2.45 | 2.46 | 4.63 |
+| Inter-step TPU idle gap (ms) | 6.25 | 1.71 | 0.04 | 0.04 | 0.04 |
+| TPU duty cycle | 74.2% | 70.6% | 98.4% | 98.4% | 99.1% |
+| Pallas `_decode_fn` average per layer (us) | 714.5 | 123.6 | 6.0 | 29.8 | 117.6 |
+| CPU enqueue time per step (ms) | 2.73 | 5.95 | 1.60 | 1.53 | 1.64 |
 
 Five conclusions follow from the traces:
 
-1. Standalone 4D per-layer KV tensors cut eager decode time from `187.23 ms` to `69.52 ms` (2.7x faster). Static bucketing in `TpuCompiledDecode` collapses all 24 layers into one XLA executable (`tpu_compiled_decode_L212_split*_fwd`). That cuts PJRT (the TPU runtime launch interface) launches from `1,051` per step to `3` per step (`as_strided`, forward, and `argmax`).
-2. Grouping query heads by KV head (`7:1` GQA on `Qwen2.5-0.5B`) and skipping padded pages cut Pallas `_decode_fn` latency sharply. Per-layer time dropped `14.3x` at `b=1` (`95.6 us` to `6.7 us`) and `22.9x` at `b=8` (`714.5 us` to `31.2 us`). At `b=8`, total Pallas time dropped from `17.15 ms/step` to `0.75 ms/step`.
-3. Non-attention ops across all 24 layers stay flat at `1.18` to `1.40 ms/step` from `b=1` to `b=32`. That is close to the `0.62 ms` HBM bandwidth floor for streaming 1 GB of `bfloat16` weights on TPU v6e (`1.6 TB/s`).
-4. Packing `block_tables`, `seq_lens`, and `position_ids` into `StaticStep.flat` cut synchronous `tpu_decode.begin` at `b=32` from `1.34 ms` to `0.39 ms` (3.5x faster). Zero-copy `DeviceTokens` cut `tpu_decode.inputs` to `0.06 ms` and removed every per-step `CopyTpuToCpu` sync. Throughput rose to `316.0 tok/s` at `b=1`, `2,451.4 tok/s` at `b=8`, and `6,244.5 tok/s` at `b=32`.
-5. In the Phase 5 async traces, `step.flat.copy_(staging)` inside `tpu_decode.begin` blocks for `2.30 ms` at `b=1` and `4.59 ms` at `b=32`. Because each bucket owns one `step.flat` buffer, step `t+1` waits for step `t` to release `step.flat` before starting `tpu_decode.forward` (`0.84` to `0.97 ms`).
+1. Standalone 4D per-layer KV tensors cut eager decode time on v6e from `187.23 ms` to `69.52 ms` (2.7x faster). Static bucketing in `TpuCompiledDecode` collapses all 24 layers into one XLA executable (`embedding_L105_split*_fwd`). That cuts PJRT (the TPU runtime launch interface) launches from `1,051` per step to `3` per step (`as_strided`, forward, and `argmax`).
+2. Grouping query heads by KV head (`7:1` GQA on `Qwen2.5-0.5B`) and skipping padded pages cut Pallas `_decode_fn` latency sharply. On v6e, per-layer time dropped `14.3x` at `b=1` (`95.6 us` to `6.7 us`) and `22.9x` at `b=8` (`714.5 us` to `31.2 us`). On v5e, per-layer Pallas time is `6.0 us` at `b=1`, `29.8 us` at `b=8`, and `117.6 us` at `b=32`.
+3. Packing `block_tables`, `seq_lens`, and `position_ids` into `StaticStep.flat` cut synchronous `tpu_decode.begin` at `b=32` from `1.34 ms` to `0.39 ms` (3.5x faster). Zero-copy `DeviceTokens` cut `tpu_decode.inputs` to `0.06 ms` and removed every per-step `CopyTpuToCpu` sync.
+4. In Phase 5, `step.flat.copy_(staging, non_blocking=False)` issued `TransferToDevice` in `0.15 ms` and then blocked until the prior step finished (`4.59 ms` at `b=32`). That wait left a `1.71 ms` TPU idle gap on every step.
+5. In Phase 6, `non_blocking=True` with a 4-slot `staging_ring` dropped CPU enqueue time to `1.53` to `1.64 ms/step`, hidden behind TPU compute. The inter-step TPU gap fell from `1.71 ms` to `0.04 ms` (just `tt_jit_argmax`). That reached `98.4%` to `99.1%` TPU duty cycle and `7,338.7 tok/s` at `b=32` on one Spot TPU v5e chip.
 
 ## Hardware compatibility notes
 
@@ -87,5 +104,5 @@ Five conclusions follow from the traces:
 
 ## Next optimization steps
 
-1. Double-buffer `StaticStep.flat` (ping-pong two buffers per bucket) in `TpuCompiledDecode`. That removes the `step.flat.copy_` hazard wait and overlaps `tpu_decode.forward` (`0.85 ms`) behind TPU execution, moving `b=1` toward `550 tok/s` and `b=32` toward `7,400 tok/s`.
+1. Re-run Phase 6 on TPU v6e once capacity opens to record `99%` duty-cycle throughput on v6e (`1.6 TB/s` HBM).
 2. Add a multi-chip `tpu_dist` tensor-parallel smoke test for larger models (such as 7B or 14B) on `v6e-4` or `v5litepod-4`.

@@ -79,7 +79,7 @@ for candidate_zone in "${ZONES[@]}"; do
     --zone="$candidate_zone" \
     --accelerator-type="$ACCEL" \
     --version="$RUNTIME" \
-    "${SPOT_FLAG[@]}"; then
+    ${SPOT_FLAG[@]+"${SPOT_FLAG[@]}"}; then
     ACTIVE_ZONE="$candidate_zone"
     ZONE="$candidate_zone"
     break

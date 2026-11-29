@@ -588,6 +588,18 @@ def test_static_step_packs_tpu_metadata_into_single_flat_buffer() -> None:
     assert step_cuda.block_tables is None
     assert step_cuda.seq_lens is None
     assert step_cuda.position_ids is None
+    assert step_cuda.staging_ring == ()
+
+    # TPU staging ring rotates across 4 distinct host buffers and rebinds views.
+    ptrs = []
+    for _ in range(4):
+        step_tpu.rotate_staging()
+        assert step_tpu.host_position_ids is not None
+        assert step_tpu.host_position_ids.untyped_storage().data_ptr() == (
+            step_tpu.staging.untyped_storage().data_ptr()
+        )
+        ptrs.append(step_tpu.staging.untyped_storage().data_ptr())
+    assert len(set(ptrs)) == 4
 
 
 def test_tpu_compiled_decode_device_tokens_matches_sync(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -263,8 +263,10 @@ class TpuCompiledDecode:
             and step.host_position_ids is not None
         )
         with record_function("tpu_decode.inputs"):
-            # Stage `position_ids` in `step.staging` so `begin_static_decode`
-            # moves every integer buffer to TPU in one host-to-device copy.
+            # Rotate to a fresh host staging buffer so a non-blocking H2D copy
+            # from the previous step never races with CPU writes.
+            step.rotate_staging()
+            assert step.host_position_ids is not None
             if active < batch:
                 step.host_position_ids.zero_()
             step.host_position_ids[0, :active] = torch.tensor(positions, dtype=torch.int32)
@@ -281,7 +283,9 @@ class TpuCompiledDecode:
                 if active < batch:
                     entry.host_input_ids.zero_()
                 entry.host_input_ids[0, :active] = torch.tensor(token_ids, dtype=torch.long)
-                entry.input_ids.copy_(entry.host_input_ids)
+                entry.input_ids.copy_(
+                    entry.host_input_ids, non_blocking=is_tpu_device(self._device)
+                )
                 in_ids = entry.input_ids
 
         with torch.inference_mode():
