@@ -30,7 +30,7 @@ if [[ -n "${ZONE:-}" ]]; then
 elif [[ "$ACCEL" == v6e-* ]]; then
   ZONES=(europe-west4-a us-east1-d us-central1-a us-east5-b)
 else
-  ZONES=(us-west4-a us-south1-a europe-west4-b europe-west4-a us-central1-a us-west1-c)
+  ZONES=(us-south1-a us-west4-a europe-west4-b europe-west4-a us-central1-a us-west1-c)
 fi
 
 if [[ -z "${RUNTIME:-}" ]]; then
@@ -125,6 +125,7 @@ gcloud compute tpus tpu-vm ssh "$VM_NAME" \
       set -a
       source /tmp/tpu_dist_env.sh || true
       set +a
+      export TORCH_TPU_SPMD_HANDSHAKE_STAGE=COMPILE_STAGE
       torchrun --nproc_per_node=${NPROC} ${SCRIPT} --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}
     else
       python ${SCRIPT} --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}

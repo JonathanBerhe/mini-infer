@@ -737,3 +737,18 @@ def test_model_runner_shards_kv_heads_under_tp(monkeypatch: pytest.MonkeyPatch) 
         attention_backend="torch",
     )
     assert runner.block_pool.num_kv_heads == 1
+
+
+def test_vocab_embedding_spmd_buffers_and_spmd_safe_predicate() -> None:
+    """Rank-bound buffers stay non-persistent and `_model_is_spmd_safe` checks row biases."""
+    from mini_infer.distributed.embedding import VocabParallelEmbedding
+    from mini_infer.distributed.linear import RowParallelLinear
+    from mini_infer.engine.tpu_compiled_decode import _model_is_spmd_safe
+
+    emb = VocabParallelEmbedding(16, 8)
+    assert list(emb.state_dict().keys()) == ["weight"]
+
+    m_no_bias = torch.nn.Sequential(RowParallelLinear(8, 8, bias=False))
+    m_with_bias = torch.nn.Sequential(RowParallelLinear(8, 8, bias=True))
+    assert _model_is_spmd_safe(m_no_bias) is True
+    assert _model_is_spmd_safe(m_with_bias) is False

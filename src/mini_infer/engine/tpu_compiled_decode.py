@@ -33,10 +33,27 @@ from mini_infer.cache.block_pool import BlockPool
 from mini_infer.cache.packed_attention import effective_attention_backend
 from mini_infer.cache.paged_kv_cache import PagedKVCache, StaticStep
 from mini_infer.device import is_tpu_device
+from mini_infer.distributed.group import get_world_size
+from mini_infer.distributed.linear import RowParallelLinear
 from mini_infer.engine.device_tokens import DeviceTokens
 
 DEFAULT_TPU_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
 DEFAULT_TPU_PAGE_BUCKETS: tuple[int, ...] = (16, 64, 256)
+
+
+def _model_is_spmd_safe(model: Any) -> bool:
+    """Whether every TP rank runs the exact same ops in `model` for SPMD collective fusion.
+
+    `RowParallelLinear` adds its bias on rank 0 only, which creates rank-0-only
+    ops. Models without row-parallel biases (such as Qwen2, Qwen3, Llama, and
+    Gemma) are strictly SPMD across all ranks.
+    """
+    modules_fn = getattr(model, "modules", None)
+    if not callable(modules_fn):
+        return False
+    return not any(
+        isinstance(mod, RowParallelLinear) and mod.bias is not None for mod in modules_fn()
+    )
 
 
 def tpu_compiled_decode_blocker(
@@ -218,8 +235,18 @@ class TpuCompiledDecode:
             return logits
 
         if self._compile_backend is not None:
+            fn_to_compile: Callable[..., torch.Tensor] = _forward_fn
+            if (
+                self._compile_backend == "tpu"
+                and get_world_size() > 1
+                and _model_is_spmd_safe(model)
+            ):
+                tpu_dist_mod = getattr(getattr(torch, "tpu", None), "distributed", None)
+                spmd_safe = getattr(tpu_dist_mod, "spmd_safe", None)
+                if callable(spmd_safe):
+                    fn_to_compile = spmd_safe(fn_to_compile)
             compiled: Callable[..., torch.Tensor] = torch.compile(
-                _forward_fn,
+                fn_to_compile,
                 backend=self._compile_backend,
                 fullgraph=self._fullgraph,
             )
