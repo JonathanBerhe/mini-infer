@@ -434,7 +434,7 @@ class _QwenGatedAttention(nn.Module):
     but numerically wrong result.
     """
 
-    def __init__(self, cfg: Qwen35Config) -> None:
+    def __init__(self, cfg: Qwen35Config, rotary: RotaryEmbedding | None = None) -> None:
         super().__init__()
         self.cfg = cfg
         self.q_proj = nn.Linear(
@@ -445,7 +445,9 @@ class _QwenGatedAttention(nn.Module):
         self.o_proj = nn.Linear(cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size, bias=False)
         self.q_norm = GemmaRMSNorm(cfg.head_dim, eps=cfg.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(cfg.head_dim, eps=cfg.rms_norm_eps)
-        self.rotary = RotaryEmbedding(cfg.rotary_dim, base=cfg.rope_theta)
+        self.rotary = (
+            rotary if rotary is not None else RotaryEmbedding(cfg.rotary_dim, base=cfg.rope_theta)
+        )
         # Latent Sparse Attention, set by `enable_lsa`.
         self.lsa: LsaConfig | None = None
         self.lsa_projection: IndexProjection | None = None
@@ -463,6 +465,8 @@ class _QwenGatedAttention(nn.Module):
         row_starts: torch.Tensor,
         kv_len: int | None,
         host_starts: list[int] | None = None,
+        positions: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """`kv_len` is the cache length after this span, known on the host.
 
@@ -491,9 +495,13 @@ class _QwenGatedAttention(nn.Module):
 
         # Absolute positions per row, so a chunked-prefill continuation or a
         # ragged decode step positions each request correctly.
-        offsets = torch.arange(seq_len, device=hidden.device, dtype=torch.long)
-        positions = row_starts.view(batch, 1) + offsets.view(1, seq_len)
-        cos, sin = self.rotary(hidden, positions)
+        if positions is None:
+            offsets = torch.arange(seq_len, device=hidden.device, dtype=torch.long)
+            positions = row_starts.view(batch, 1) + offsets.view(1, seq_len)
+        if position_embeddings is None:
+            cos, sin = self.rotary(hidden, positions)
+        else:
+            cos, sin = position_embeddings
         query, key = apply_rotary_pos_emb_partial(query, key, cos, sin)
 
         if layer_state is None:
@@ -690,7 +698,12 @@ class _QwenGatedAttention(nn.Module):
 class _QwenDecoderLayer(nn.Module):
     """One decoder layer; `layer_kind` picks which mixer it holds."""
 
-    def __init__(self, cfg: Qwen35Config, layer_kind: str) -> None:
+    def __init__(
+        self,
+        cfg: Qwen35Config,
+        layer_kind: str,
+        rotary: RotaryEmbedding | None = None,
+    ) -> None:
         super().__init__()
         self.layer_kind = layer_kind
         self.input_layernorm = GemmaRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
@@ -698,7 +711,7 @@ class _QwenDecoderLayer(nn.Module):
         if layer_kind == LINEAR_ATTENTION:
             self.linear_attn = _QwenGatedDeltaNet(cfg)
         else:
-            self.self_attn = _QwenGatedAttention(cfg)
+            self.self_attn = _QwenGatedAttention(cfg, rotary=rotary)
         self.mlp = SwiGLU(cfg.hidden_size, cfg.intermediate_size)
 
     def forward(
@@ -708,12 +721,22 @@ class _QwenDecoderLayer(nn.Module):
         row_starts: torch.Tensor,
         kv_len: int | None,
         host_starts: list[int] | None = None,
+        positions: torch.Tensor | None = None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         normed = self.input_layernorm(hidden)
         if self.layer_kind == LINEAR_ATTENTION:
             mixed = self.linear_attn(normed, layer_state, row_starts, kv_len)
         else:
-            mixed = self.self_attn(normed, layer_state, row_starts, kv_len, host_starts)
+            mixed = self.self_attn(
+                normed,
+                layer_state,
+                row_starts,
+                kv_len,
+                host_starts,
+                positions=positions,
+                position_embeddings=position_embeddings,
+            )
         hidden = hidden + mixed
         out: torch.Tensor = hidden + self.mlp(self.post_attention_layernorm(hidden))
         return out
@@ -723,7 +746,10 @@ class _QwenInnerModel(nn.Module):
     def __init__(self, cfg: Qwen35Config) -> None:
         super().__init__()
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList(_QwenDecoderLayer(cfg, kind) for kind in cfg.layer_types)
+        self.rotary_emb = RotaryEmbedding(cfg.rotary_dim, base=cfg.rope_theta)
+        self.layers = nn.ModuleList(
+            _QwenDecoderLayer(cfg, kind, rotary=self.rotary_emb) for kind in cfg.layer_types
+        )
         self.norm = GemmaRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
 
 
@@ -864,9 +890,21 @@ class Qwen35ForConditionalGeneration(BaseCausalLM):
         layers need to cluster the key blocks the span closes.
         """
         hidden = self.model.embed_tokens(input_ids)
+        batch, seq_len = input_ids.shape
+        offsets = torch.arange(seq_len, device=hidden.device, dtype=torch.long)
+        positions = row_starts.view(batch, 1) + offsets.view(1, seq_len)
+        position_embeddings = self.model.rotary_emb(hidden, positions)
         for layer_idx, layer_module in enumerate(self.model.layers):
             layer_state = state_cache.layer(layer_idx) if state_cache is not None else None
-            hidden = layer_module(hidden, layer_state, row_starts, kv_len, host_starts)
+            hidden = layer_module(
+                hidden,
+                layer_state,
+                row_starts,
+                kv_len,
+                host_starts,
+                positions=positions,
+                position_embeddings=position_embeddings,
+            )
         hidden = self.model.norm(hidden)
         logits: torch.Tensor = self.lm_head(hidden)
         return logits

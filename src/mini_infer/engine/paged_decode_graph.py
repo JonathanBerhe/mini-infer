@@ -96,6 +96,7 @@ class PagedDecodeGraph:
         self._inputs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._inputs_copied: dict[int, Any] = {}
         self._graphs: dict[int, Any] = {}
+        self._memory_pool: Any = None
         self._logits: dict[int, torch.Tensor] = {}
         for batch in self._buckets:
             self._capture(batch)
@@ -218,8 +219,10 @@ class PagedDecodeGraph:
             cache.begin_static_decode(step, active=0)
             try:
                 plan_static_step(cache, self._device)
-                with torch.cuda.graph(graph):
+                with torch.cuda.graph(graph, pool=self._memory_pool):
                     self._logits[batch] = self._forward(batch, cache)
             finally:
                 cache.end_static_step(publish=False)
+        if self._memory_pool is None:
+            self._memory_pool = graph.pool()
         self._graphs[batch] = graph

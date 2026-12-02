@@ -172,8 +172,14 @@ def packed_attention_forward(
         supports_flashinfer_backend,
     )
 
+    # FlashInfer and FlashAttention 2 support head_dim up to 256.
+    # Layers with head_dim > 256 (for example Gemma 4 global layers with
+    # head_dim=512) fall through to `packed_attention_torch` per layer while
+    # smaller-head layers in the same model stay on FlashInfer.
+    head_dim = q.shape[2]
     if (
-        cache._pool.attention_backend == "flashinfer"
+        head_dim <= 256
+        and cache._pool.attention_backend == "flashinfer"
         and supports_flashinfer_backend(q.device)
         and cache._pool.kv_quant in (None, "fp8", "nvfp4")
     ):
@@ -181,7 +187,7 @@ def packed_attention_forward(
             q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
         )
 
-    if supports_packed_kernel(q.device):
+    if head_dim <= 256 and supports_packed_kernel(q.device):
         from mini_infer.cache.turbo_kernel import (
             fused_turbo_attention_decode,
             supports_fused_attn_kernel,
@@ -308,6 +314,54 @@ def packed_attention_torch(
         q_b = q[q_start:q_end]
         k_b = k[k_start:k_end]
         v_b = v[k_start:k_end]
+
+        # On CUDA with bf16/fp16 and no custom block_mask or sliding window
+        # (for example Gemma 4 global head_dim=512 layers), use PyTorch SDPA
+        # with enable_gqa so attention avoids materializing fp32 (Q, H, K)
+        # score tensors and KV repeat_interleave copies.
+        if (
+            block_mask is None
+            and window is None
+            and q_b.is_cuda
+            and q_b.dtype in (torch.bfloat16, torch.float16)
+        ):
+            q_4d = q_b.transpose(0, 1).unsqueeze(0)
+            k_4d = k_b.transpose(0, 1).unsqueeze(0)
+            v_4d = v_b.transpose(0, 1).unsqueeze(0)
+            if q_len == 1:
+                sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    scale=softmax_scale,
+                    is_causal=False,
+                    enable_gqa=(group_size > 1),
+                )
+            elif q_len == k_len:
+                sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    scale=softmax_scale,
+                    is_causal=True,
+                    enable_gqa=(group_size > 1),
+                )
+            else:
+                q_offset = k_len - q_len
+                q_abs_positions = torch.arange(q_len, device=q.device) + q_offset
+                k_positions = torch.arange(k_len, device=q.device)
+                allowed = k_positions[None, :] <= q_abs_positions[:, None]
+                sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    attn_mask=allowed,
+                    scale=softmax_scale,
+                    enable_gqa=(group_size > 1),
+                )
+            out[q_start:q_end] = sdpa_out[0].transpose(0, 1)
+            continue
+
         if group_size > 1:
             k_b = k_b.repeat_interleave(group_size, dim=1)
             v_b = v_b.repeat_interleave(group_size, dim=1)

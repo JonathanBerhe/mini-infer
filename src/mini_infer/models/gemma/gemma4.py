@@ -175,7 +175,7 @@ class _Gemma4InnerModel(nn.Module):
                 )
             )
         self.layers = nn.ModuleList(layers)
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
 
 
 @register_model
@@ -213,6 +213,8 @@ class Gemma4ForCausalLM(BaseCausalLM):
         position_ids: torch.Tensor,
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        logits_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Gemma scales token embeddings by sqrt(hidden_size) once at the input.
         x = self.model.embed_tokens(input_ids) * math.sqrt(self.cfg.hidden_size)
@@ -227,6 +229,8 @@ class Gemma4ForCausalLM(BaseCausalLM):
                 else (cos_local, sin_local)
             )
             x = layer(x, pe, past_key_values, cu_seqlens_q)
+        if logits_rows is not None:
+            x = x.index_select(1, logits_rows)
         x = self.model.norm(x)
         logits: torch.Tensor = self.lm_head(x)
         if self.cfg.final_logit_softcapping is not None:
@@ -269,16 +273,9 @@ class Gemma4ForCausalLM(BaseCausalLM):
         return set()
 
     def required_attention_backend(self) -> str | None:
-        # Full layers carry head_dim=512, which FlashAttention 2 and
-        # FlashInfer's prefill kernel both reject (FA2 caps at 256;
-        # FlashInfer's `BatchPrefillWithPagedKVCache` errors out with an
-        # "Invalid configuration" runtime error). Force the materialized
-        # PyTorch SDPA path for the whole model — same conclusion vLLM
-        # and SGLang reach for Gemma 4 (they force their Triton unified
-        # kernel; we don't ship one, so SDPA materialized is our
-        # equivalent head_dim-agnostic fallback).
-        if max(self.cfg.head_dim, self.cfg.global_head_dim) > 256:
-            return "torch"
+        # Sliding layers use head_dim=256 and run on FlashInfer or FlashAttention.
+        # Global layers with head_dim > 256 fall back per layer inside
+        # `packed_attention_forward` instead of forcing `"torch"` model-wide.
         return None
 
     @staticmethod

@@ -80,6 +80,7 @@ class ModelRunner:
         self._decode_graph: PagedDecodeGraph | None = None
         # Set by `enable_prefill_graph`: other packed steps that fit a bucket replay one.
         self._prefill_graph: PagedPrefillGraph | None = None
+        self._selects_rows = "logits_rows" in inspect.signature(model.forward).parameters
 
     @classmethod
     def from_pretrained(
@@ -246,7 +247,7 @@ class ModelRunner:
 
     def _model_selects_rows(self) -> bool:
         """Whether the model's forward takes `logits_rows` and runs the head on those rows only."""
-        return "logits_rows" in inspect.signature(self._model.forward).parameters
+        return self._selects_rows
 
     def forward_step(
         self,

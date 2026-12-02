@@ -26,6 +26,9 @@ def mla_packed_attention_forward(
     cu_seqlens_k: torch.Tensor,
     softmax_scale: float,
     dsa_topk: list[torch.Tensor] | None = None,
+    *,
+    cu_seqlens_q_list: list[int] | None = None,
+    cu_seqlens_k_list: list[int] | None = None,
 ) -> torch.Tensor:
     """Per-request causal SDPA with asymmetric V head_dim.
 
@@ -62,12 +65,22 @@ def mla_packed_attention_forward(
         )
     batch_size = cu_seqlens_q.shape[0] - 1
     out = torch.empty(q.shape[0], q.shape[1], v.shape[2], dtype=q.dtype, device=q.device)
+    cu_q = (
+        cu_seqlens_q_list
+        if cu_seqlens_q_list is not None
+        else [int(x) for x in cu_seqlens_q.tolist()]
+    )
+    cu_k = (
+        cu_seqlens_k_list
+        if cu_seqlens_k_list is not None
+        else [int(x) for x in cu_seqlens_k.tolist()]
+    )
 
     for batch_idx in range(batch_size):
-        q_start = int(cu_seqlens_q[batch_idx])
-        q_end = int(cu_seqlens_q[batch_idx + 1])
-        k_start = int(cu_seqlens_k[batch_idx])
-        k_end = int(cu_seqlens_k[batch_idx + 1])
+        q_start = cu_q[batch_idx]
+        q_end = cu_q[batch_idx + 1]
+        k_start = cu_k[batch_idx]
+        k_end = cu_k[batch_idx + 1]
         q_len = q_end - q_start
         k_len = k_end - k_start
         if q_len == 0:

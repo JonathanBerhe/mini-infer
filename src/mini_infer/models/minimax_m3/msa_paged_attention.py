@@ -94,6 +94,62 @@ def _selected_pool_entries(
     return pool_ids.reshape(-1).to(torch.int32), base.reshape(-1).to(torch.int32)
 
 
+def _selected_pool_entries_batched(
+    selected_blocks: list[torch.Tensor],
+    block_tables: list[torch.Tensor],
+    seq_lens_t: torch.Tensor,
+    index_block_size: int,
+    pool_block_size: int,
+    num_kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Translate selected index-block ids into physical pool ids and base positions for a batch.
+
+    Computes all `(batch, num_kv_heads)` rows in one vectorized GPU pass instead
+    of looping per request and per head. Output tensors have shape
+    `(batch, num_kv_heads, max_entries)` in int32 and match `_selected_pool_entries`.
+    """
+    device = seq_lens_t.device
+    batch = len(selected_blocks)
+    ratio = index_block_size // pool_block_size
+
+    topks = [t.shape[1] for t in selected_blocks]
+    max_topk = max(topks)
+    if all(tk == max_topk for tk in topks):
+        sel = torch.stack(selected_blocks, dim=0).to(device=device, dtype=torch.int64)
+    else:
+        sel = torch.full((batch, num_kv_heads, max_topk), -1, dtype=torch.int64, device=device)
+        for r, sb in enumerate(selected_blocks):
+            sel[r, :, : sb.shape[1]] = sb.to(device=device, dtype=torch.int64)
+
+    # Sort each (request, kv_head) row ascending so accumulation order matches the oracle.
+    sel = sel.sort(dim=-1).values
+    max_entries = max_topk * ratio
+    chunk = torch.arange(ratio, device=device, dtype=torch.int64)
+    logical = (sel.unsqueeze(-1) * ratio + chunk).reshape(batch, num_kv_heads, max_entries)
+    base = logical * pool_block_size
+    sel_valid = (sel >= 0).unsqueeze(-1).expand(batch, num_kv_heads, max_topk, ratio)
+    valid = sel_valid.reshape(batch, num_kv_heads, max_entries) & (
+        base < seq_lens_t.to(torch.int64)[:, None, None]
+    )
+
+    table_lens = [bt.numel() for bt in block_tables]
+    max_blocks = max(max(table_lens, default=0), 1)
+    if all(tl_ == max_blocks for tl_ in table_lens):
+        tables = torch.stack(block_tables, dim=0).to(device=device, dtype=torch.int64)
+    else:
+        tables = torch.zeros((batch, max_blocks), dtype=torch.int64, device=device)
+        for r, bt in enumerate(block_tables):
+            if bt.numel() > 0:
+                tables[r, : bt.numel()] = bt.to(device=device, dtype=torch.int64)
+
+    logical_safe = logical.clamp(min=0, max=max_blocks - 1)
+    req_idx = torch.arange(batch, device=device, dtype=torch.int64)[:, None, None]
+    gathered = tables[req_idx, logical_safe]
+    pool_ids = torch.where(valid, gathered, 0).to(torch.int32)
+    base_pos = torch.where(valid, base, -1).to(torch.int32)
+    return pool_ids.contiguous(), base_pos.contiguous()
+
+
 def msa_paged_decode_torch(
     q: torch.Tensor,
     k_pool_layer: torch.Tensor,
@@ -278,7 +334,7 @@ if _TRITON_AVAILABLE:
             + (kv_h * GROUP + g_offsets[:, None]) * stride_o_h
             + d_offsets[None, :] * stride_o_d
         )
-        tl.store(Out_ptr + out_offsets, out)
+        tl.store(Out_ptr + out_offsets, out.to(Out_ptr.dtype.element_ty))
 
 
 def msa_paged_decode_triton(
@@ -322,34 +378,19 @@ def msa_paged_decode_triton(
         )
 
     num_kv_heads_local = k_pool_layer.shape[2]
-    per_req_head = [
-        [
-            _selected_pool_entries(
-                selected_blocks[r][kv_h],
-                block_tables[r],
-                seq_lens[r],
-                index_block_size,
-                pool_block_size,
-            )
-            for kv_h in range(num_kv_heads_local)
-        ]
-        for r in range(batch)
-    ]
-    max_entries = max(ids.numel() for heads in per_req_head for ids, _ in heads)
-    pool_ids = torch.zeros(
-        (batch, num_kv_heads_local, max_entries), dtype=torch.int32, device=q.device
-    )
-    base_pos = torch.full(
-        (batch, num_kv_heads_local, max_entries), -1, dtype=torch.int32, device=q.device
-    )
-    for r, heads in enumerate(per_req_head):
-        for kv_h, (ids, base) in enumerate(heads):
-            pool_ids[r, kv_h, : ids.numel()] = ids
-            base_pos[r, kv_h, : base.numel()] = base
     seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=q.device)
+    pool_ids, base_pos = _selected_pool_entries_batched(
+        selected_blocks,
+        block_tables,
+        seq_lens_t,
+        index_block_size,
+        pool_block_size,
+        num_kv_heads_local,
+    )
+    max_entries = pool_ids.shape[2]
 
     q_c = q.contiguous()
-    out_fp32 = torch.empty((batch, num_q_heads, head_dim), dtype=torch.float32, device=q.device)
+    out = torch.empty((batch, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
     grid = (batch, num_kv_heads)
     _msa_paged_decode_kernel[grid](
         q_c,
@@ -358,7 +399,7 @@ def msa_paged_decode_triton(
         pool_ids,
         base_pos,
         seq_lens_t,
-        out_fp32,
+        out,
         max_entries,
         q_c.stride(0),
         q_c.stride(1),
@@ -367,15 +408,15 @@ def msa_paged_decode_triton(
         k_pool_layer.stride(1),
         k_pool_layer.stride(2),
         k_pool_layer.stride(3),
-        out_fp32.stride(0),
-        out_fp32.stride(1),
-        out_fp32.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
         GROUP=group,
         HEAD_DIM=head_dim,
         POOL_BLOCK_SIZE=pool_block_size,
         SCALE=scale,
     )
-    return out_fp32.to(q.dtype)
+    return out
 
 
 def msa_paged_decode(

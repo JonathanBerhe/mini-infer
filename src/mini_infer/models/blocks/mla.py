@@ -133,7 +133,7 @@ class MLAAttention(nn.Module):
         else:
             self.q_proj = None  # type: ignore[assignment]
             self.q_a_proj = nn.Linear(hidden_size, q_lora_rank, bias=attention_bias)
-            self.q_a_layernorm = RMSNorm(q_lora_rank, eps=rms_norm_eps)
+            self.q_a_layernorm = RMSNorm(q_lora_rank, eps=rms_norm_eps, fused=True)
             self.q_b_proj = ColumnParallelLinear(
                 q_lora_rank, num_heads * self.qk_head_dim, bias=False
             )
@@ -144,7 +144,7 @@ class MLAAttention(nn.Module):
         self.kv_a_proj_with_mqa = nn.Linear(
             hidden_size, kv_lora_rank + qk_rope_head_dim, bias=attention_bias
         )
-        self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=rms_norm_eps)
+        self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=rms_norm_eps, fused=True)
         # `kv_b_proj` decompresses the shared latent into `num_heads`-many
         # `(K-nope, V)` pairs. Column-parallel by head: each rank produces
         # its head slice of the decompressed K and V.
@@ -168,6 +168,8 @@ class MLAAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        q_latent: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Run the DSA indexer to pick per-request top-k keys (cache-aware).
 
@@ -180,7 +182,8 @@ class MLAAttention(nn.Module):
         if self.indexer is None:
             raise RuntimeError("compute_dsa_topk requires an attached DSA indexer")
         assert self.q_a_proj is not None and self.q_a_layernorm is not None
-        q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        if q_latent is None:
+            q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
         # The indexer is duck-typed (GlmDsaIndexer); MLAAttention stays generic.
         indexer: Any = self.indexer
         result: list[torch.Tensor] = indexer.forward_cached(
@@ -200,6 +203,8 @@ class MLAAttention(nn.Module):
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
         dsa_topk: list[torch.Tensor] | None = None,
+        *,
+        q_latent: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # hidden_states: (1, total_q, hidden_size). Engine packs the batch
         # along dim 1; per-request boundaries live in cu_seqlens_q.
@@ -207,7 +212,6 @@ class MLAAttention(nn.Module):
         assert bsz == 1, "MLAAttention expects packed-batch convention (B=1)"
 
         # --- Q path ---
-        q_latent: torch.Tensor | None = None
         if self.q_lora_rank is None:
             assert self.q_proj is not None
             q = self.q_proj(hidden_states)
@@ -215,9 +219,10 @@ class MLAAttention(nn.Module):
             assert self.q_a_proj is not None
             assert self.q_a_layernorm is not None
             assert self.q_b_proj is not None
-            # Keep the shared low-rank latent: the DSA indexer (if any) scores
-            # from it, matching HF where the indexer reuses `q_resid`.
-            q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
+            # Reuse precomputed q_latent when the caller ran the DSA indexer on
+            # this layer so q_a_proj and q_a_layernorm run once.
+            if q_latent is None:
+                q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
             q = self.q_b_proj(q_latent)
         # q: (1, total_q, num_heads_local * qk_head_dim)
         # → (1, num_heads_local, total_q, qk_head_dim). Under TP each rank
@@ -313,6 +318,8 @@ class MLAAttention(nn.Module):
             cu_seqlens_k,
             self._softmax_scale,
             dsa_topk=dsa_topk,
+            cu_seqlens_q_list=past_key_values.cu_seqlens_q_list(cu_seqlens_q),
+            cu_seqlens_k_list=past_key_values.cu_seqlens_k_list(),
         )
         # attn_out: (total_q, num_heads_local, v_head_dim)
 

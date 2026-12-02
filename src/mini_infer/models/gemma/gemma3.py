@@ -138,6 +138,8 @@ class Gemma3ForCausalLM(BaseCausalLM):
         position_ids: torch.Tensor,
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        logits_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Gemma scales token embeddings by sqrt(hidden_size) once at the input.
         x = self.model.embed_tokens(input_ids) * math.sqrt(self.cfg.hidden_size)
@@ -147,6 +149,8 @@ class Gemma3ForCausalLM(BaseCausalLM):
             kind = self.cfg.layer_types[layer_idx]
             pe = (cos_local, sin_local) if kind == "sliding_attention" else (cos_global, sin_global)
             x = layer(x, pe, past_key_values, cu_seqlens_q)
+        if logits_rows is not None:
+            x = x.index_select(1, logits_rows)
         x = self.model.norm(x)
         logits: torch.Tensor = self.lm_head(x)
         return logits

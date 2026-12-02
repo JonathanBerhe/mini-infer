@@ -183,8 +183,26 @@ def grouped_expert_mlp(
     bounds = torch.arange(num_local, device=x.device, dtype=sorted_ids.dtype)
     offs = torch.searchsorted(sorted_ids, bounds, right=True).to(torch.int32)
 
-    rows = x.index_select(0, order // top_k)
-    hidden = activation(_grouped_matmul(rows, gate_up, offs, sorted_ids, num_experts))
+    token_order = order // top_k
+    if isinstance(gate_up, BlockFp4Weight) and gate_up.e8m0_scale is not None:
+        # Quantize each token once before duplicating across top_k experts.
+        quantized_x, act_scale_x = quantize_e4m3_rows(x.contiguous())
+        q_rows = quantized_x.index_select(0, token_order)
+        s_rows = act_scale_x.index_select(0, token_order)
+        gate_up_out = block_fp4_grouped_mm(
+            q_rows,
+            gate_up.packed,
+            gate_up.e8m0_scale,
+            block=gate_up.block,
+            row_experts=sorted_ids,
+            group_ends=offs,
+            act_scale=s_rows,
+            out_dtype=x.dtype,
+        )
+        hidden = activation(gate_up_out)
+    else:
+        rows = x.index_select(0, token_order)
+        hidden = activation(_grouped_matmul(rows, gate_up, offs, sorted_ids, num_experts))
     out_rows = _grouped_matmul(hidden, down, offs, sorted_ids, num_experts)
 
     weighted = out_rows.to(acc_dtype) * topk_weights.reshape(-1)[order].to(acc_dtype)[:, None]

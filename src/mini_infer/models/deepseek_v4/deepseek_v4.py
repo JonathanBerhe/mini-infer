@@ -902,20 +902,20 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                 .contiguous()
             )
 
-        for layer_idx, layer in enumerate(self.model.layers):
-            compression_ratio = self.cfg.compress_ratios[layer_idx]
-            # `compression_ratio = 0` marks a pure-SWA layer (no compressor,
-            # no indexer); it has nothing to compress, so the compressed
-            # position embeddings are empty-shaped placeholders that the
-            # SWAAttention forward ignores.
+        # Build compressed block RoPE tables once per unique compression ratio.
+        empty_block_pe: tuple[torch.Tensor, torch.Tensor] | None = None
+        block_pe_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for compression_ratio in set(self.cfg.compress_ratios):
             if compression_ratio == 0:
-                token_position_embeddings = window_token_pe
                 empty_block_table = torch.zeros(
-                    batch_size, 0, self.cfg.rope_head_dim, device=input_ids.device
+                    batch_size,
+                    0,
+                    self.cfg.rope_head_dim,
+                    device=input_ids.device,
+                    dtype=hidden_states.dtype,
                 )
-                compressed_position_embeddings = (empty_block_table, empty_block_table)
+                empty_block_pe = (empty_block_table, empty_block_table)
             else:
-                token_position_embeddings = compressed_token_pe
                 num_compressed_blocks = seqlen // compression_ratio
                 block_positions = (
                     (
@@ -925,11 +925,25 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                     .unsqueeze(0)
                     .expand(batch_size, -1)
                 )  # (B, T // m)
-                cos_for_blocks, sin_for_blocks = self.compress_rotary_emb(
-                    torch.zeros(batch_size, num_compressed_blocks, device=input_ids.device),
+                block_pe_by_ratio[compression_ratio] = self.compress_rotary_emb(
+                    torch.zeros(
+                        batch_size,
+                        num_compressed_blocks,
+                        device=input_ids.device,
+                        dtype=hidden_states.dtype,
+                    ),
                     block_positions,
                 )  # each (B, T // m, rope_head_dim)
-                compressed_position_embeddings = (cos_for_blocks, sin_for_blocks)
+
+        for layer_idx, layer in enumerate(self.model.layers):
+            compression_ratio = self.cfg.compress_ratios[layer_idx]
+            if compression_ratio == 0:
+                token_position_embeddings = window_token_pe
+                assert empty_block_pe is not None
+                compressed_position_embeddings = empty_block_pe
+            else:
+                token_position_embeddings = compressed_token_pe
+                compressed_position_embeddings = block_pe_by_ratio[compression_ratio]
             hidden_states = layer(
                 hidden_states,
                 token_position_embeddings,
@@ -1021,21 +1035,20 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                 .contiguous()
             )
 
-        for layer_idx, layer_module in enumerate(self.model.layers):
-            layer = cast(DeepseekV4DecoderLayer, layer_module)
-            compression_ratio = self.cfg.compress_ratios[layer_idx]
-            # Same per-layer compressed-position setup as `forward`. For
-            # unaligned T, `num_compressed_blocks = T // m` (floor) matches
-            # the count the cache-aware compressor emits; the remainder rides
-            # in the in-flight accumulator with no compressed entry.
+        # Build compressed block RoPE tables once per unique compression ratio.
+        empty_block_pe: tuple[torch.Tensor, torch.Tensor] | None = None
+        block_pe_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for compression_ratio in set(self.cfg.compress_ratios):
             if compression_ratio == 0:
-                token_position_embeddings = window_token_pe
                 empty_block_table = torch.zeros(
-                    batch_size, 0, self.cfg.rope_head_dim, device=input_ids.device
+                    batch_size,
+                    0,
+                    self.cfg.rope_head_dim,
+                    device=input_ids.device,
+                    dtype=hidden_states.dtype,
                 )
-                compressed_position_embeddings = (empty_block_table, empty_block_table)
+                empty_block_pe = (empty_block_table, empty_block_table)
             else:
-                token_position_embeddings = compressed_token_pe
                 num_compressed_blocks = seqlen // compression_ratio
                 block_positions = (
                     (
@@ -1045,11 +1058,26 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                     .unsqueeze(0)
                     .expand(batch_size, -1)
                 )  # (B, T // m)
-                cos_for_blocks, sin_for_blocks = self.compress_rotary_emb(
-                    torch.zeros(batch_size, num_compressed_blocks, device=input_ids.device),
+                block_pe_by_ratio[compression_ratio] = self.compress_rotary_emb(
+                    torch.zeros(
+                        batch_size,
+                        num_compressed_blocks,
+                        device=input_ids.device,
+                        dtype=hidden_states.dtype,
+                    ),
                     block_positions,
                 )  # each (B, T // m, rope_head_dim)
-                compressed_position_embeddings = (cos_for_blocks, sin_for_blocks)
+
+        for layer_idx, layer_module in enumerate(self.model.layers):
+            layer = cast(DeepseekV4DecoderLayer, layer_module)
+            compression_ratio = self.cfg.compress_ratios[layer_idx]
+            if compression_ratio == 0:
+                token_position_embeddings = window_token_pe
+                assert empty_block_pe is not None
+                compressed_position_embeddings = empty_block_pe
+            else:
+                token_position_embeddings = compressed_token_pe
+                compressed_position_embeddings = block_pe_by_ratio[compression_ratio]
             hidden_states = layer.forward_prefill_with_cache(
                 hidden_states,
                 state_cache=state_cache,
@@ -1110,6 +1138,21 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                 .contiguous()
             )
 
+        # Build flushed block RoPE once per ratio that flushes on this step.
+        block_pe_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for compression_ratio in set(self.cfg.compress_ratios) - {0}:
+            if (start_pos + 1) % compression_ratio == 0:
+                flushed_block_position_value = (start_pos // compression_ratio) * compression_ratio
+                flushed_block_position = torch.tensor(
+                    [[flushed_block_position_value]], device=input_id.device
+                ).expand(batch_size, -1)  # (B, 1)
+                block_pe_by_ratio[compression_ratio] = self.compress_rotary_emb(
+                    torch.zeros(
+                        batch_size, 1, device=input_id.device, dtype=hidden_state.dtype
+                    ),
+                    flushed_block_position,
+                )  # each (B, 1, rope_head_dim)
+
         for layer_idx, layer_module in enumerate(self.model.layers):
             # `nn.ModuleList` stores items as `nn.Module`; narrow for mypy so
             # `forward_decode` resolves on the concrete subclass.
@@ -1118,19 +1161,7 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
             token_position_embeddings = (
                 compressed_token_pe if compression_ratio != 0 else window_token_pe
             )
-            block_position_embeddings = None
-            # ratio 0 (SWA) has no compressor and never flushes a block.
-            if compression_ratio != 0 and (start_pos + 1) % compression_ratio == 0:
-                # This layer flushes a compressed block at this step;
-                # the new entry needs RoPE at position `(start_pos // m) * m`.
-                flushed_block_position_value = (start_pos // compression_ratio) * compression_ratio
-                flushed_block_position = torch.tensor(
-                    [[flushed_block_position_value]], device=input_id.device
-                ).expand(batch_size, -1)  # (B, 1)
-                cos_for_block, sin_for_block = self.compress_rotary_emb(
-                    torch.zeros(batch_size, 1, device=input_id.device), flushed_block_position
-                )  # each (B, 1, rope_head_dim)
-                block_position_embeddings = (cos_for_block, sin_for_block)
+            block_position_embeddings = block_pe_by_ratio.get(compression_ratio)
 
             hidden_state = layer.forward_decode(
                 hidden_state,
@@ -1234,7 +1265,7 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
         for compression_ratio in set(self.cfg.compress_ratios) - {0}:
             block_position = (positions // compression_ratio) * compression_ratio  # (B,)
             block_pe_by_ratio[compression_ratio] = self.compress_rotary_emb(
-                torch.zeros(batch_size, 1, device=input_id.device),
+                torch.zeros(batch_size, 1, device=input_id.device, dtype=hidden_state.dtype),
                 block_position.unsqueeze(1),
             )  # each (B, 1, rope_head_dim)
 

@@ -40,7 +40,11 @@ import torch
 from torch import nn
 from torch.nn import functional
 
-from mini_infer.cache.contiguous_attention import contiguous_backend, plan_contiguous_step
+from mini_infer.cache.contiguous_attention import (
+    contiguous_attention,
+    contiguous_backend,
+    plan_contiguous_step,
+)
 from mini_infer.models import register_model
 from mini_infer.models.base import BaseCausalLM, KVCacheDims
 from mini_infer.models.blocks.moe.glm_moe_gate import GlmNoAuxTcGate
@@ -397,7 +401,17 @@ class _NemotronAttention(nn.Module):
             rows = torch.arange(batch, device=hidden.device).view(batch, 1)
             layer_state.k[rows, positions] = key.to(layer_state.k.dtype)
             layer_state.v[rows, positions] = value.to(layer_state.v.dtype)
-            if contiguous_backend(layer_state.k) == "flashinfer":
+            backend = contiguous_backend(layer_state.k)
+            if backend == "flash_attn":
+                attn = contiguous_attention(
+                    query.transpose(1, 2),
+                    layer_state.k,
+                    layer_state.v,
+                    positions[:, -1] + 1,
+                    head_dim**-0.5,
+                )
+                return self._project(attn)
+            if backend == "flashinfer":
                 # Reads each row only up to its last written key, with no
                 # mask and no per-head copy of K and V.
                 if layer_state.plan is None:
@@ -579,7 +593,7 @@ class _NemotronBlock(nn.Module):
     def __init__(self, cfg: NemotronHConfig, kind: str) -> None:
         super().__init__()
         self.kind = kind
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps, fused=True)
         self.mixer: nn.Module
         if kind == MAMBA:
             self.mixer = _NemotronMamba2Mixer(cfg)
@@ -611,7 +625,7 @@ class _NemotronBackbone(nn.Module):
         super().__init__()
         self.embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList(_NemotronBlock(cfg, kind) for kind in cfg.layer_types)
-        self.norm_f = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
+        self.norm_f = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps, fused=True)
 
 
 @register_model

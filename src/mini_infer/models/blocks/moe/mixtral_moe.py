@@ -278,7 +278,7 @@ class MoEFFN(nn.Module):
             top_k_weights = top_k_weights * self.routed_scaling_factor
         top_k_weights = top_k_weights.to(hidden_states.dtype)
 
-        if supports_grouped_experts(flat.device):
+        if supports_grouped_experts(flat.device, dtype=flat.dtype):
             self._expert_pack = PackedSwigluExperts.current(self._expert_pack, self.experts)
             out = self._expert_pack.run(
                 flat,

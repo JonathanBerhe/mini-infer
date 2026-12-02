@@ -284,22 +284,18 @@ def test_block_pool_accepts_torch_attention_backend() -> None:
     assert pool.attention_backend == "torch"
 
 
-def test_required_attention_backend_torch_when_head_dim_above_256() -> None:
-    """Gemma 4 31B's head_dim=512 forces our materialized SDPA path.
-
-    FlashInfer's prefill kernel and flash-attn 2 both reject head_dim=512;
-    vLLM and SGLang both override the attention backend at the engine
-    level for Gemma 4. Mirror that behavior so a Modal B200 run on the
-    real 31B doesn't crash mid-prefill.
+def test_required_attention_backend_allows_per_layer_dispatch() -> None:
+    """Gemma 4 leaves the model backend open so sliding layers (head_dim=256)
+    run on FlashInfer while global layers (head_dim=512) fall back per layer in
+    `packed_attention_forward`.
     """
-    cfg_31b = _make_cfg()  # head_dim=8 sliding, global_head_dim=16 full → no override
+    cfg_31b = _make_cfg()
     assert Gemma4ForCausalLM(cfg_31b).required_attention_backend() is None
 
-    # Bump global_head_dim past 256 to mirror the real 31B's shape pattern.
     cfg_real = _make_cfg()
     cfg_real.global_head_dim = 512
     cfg_real.head_dim = 256
-    assert Gemma4ForCausalLM(cfg_real).required_attention_backend() == "torch"
+    assert Gemma4ForCausalLM(cfg_real).required_attention_backend() is None
 
 
 def test_forward_softcap_disabled_when_none() -> None:

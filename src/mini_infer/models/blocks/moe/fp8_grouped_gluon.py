@@ -96,9 +96,8 @@ _BLACKWELL_TILES: tuple[tuple[float, GluonTiles], ...] = (
     (64, (128, 64, 64, 8, 4, True)),
     (float("inf"), (128, 128, 128, 4, 4, True)),
 )
-# Up to the first Blackwell tile's limit, the Triton kernel's expert tiles are
-# as fast, so the default path keeps them there.
-_BLACKWELL_MIN_MEAN_ROWS = _BLACKWELL_TILES[0][0]
+# Use the sm100 Gluon kernel when mean rows per expert exceed 32.
+_BLACKWELL_MIN_MEAN_ROWS = 32
 # Bench hook, not a public API: force a tile.
 _TILES_FOR_BENCH: GluonTiles | None = None
 # Test hook, not a public API: the number of programs. With fewer programs
