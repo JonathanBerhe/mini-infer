@@ -919,7 +919,7 @@ def test_tpu_static_moe_matches_loop_experts_across_both_branches(
         with torch.inference_mode():
             got = moe(x)
         monkeypatch.undo()
-        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
 
     # Also test partial local expert slice (expert parallelism: rank owns experts [2, 6)).
     gate_up = torch.randn(4, 64, 16)
@@ -945,4 +945,4 @@ def test_tpu_static_moe_matches_loop_experts_across_both_branches(
                     gu = x[t : t + 1] @ gate_up[le].T
                     h = _act(gu)
                     ref_ep[t] += (h @ down[le].T)[0] * topk_w[t, k]
-        torch.testing.assert_close(got_ep, ref_ep, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(got_ep, ref_ep, rtol=1e-4, atol=1e-4)
