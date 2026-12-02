@@ -157,26 +157,26 @@ is about 17 GB.
 ## Prefill
 
 A prompt runs through the Gated DeltaNet layers in chunks of 64 tokens with
-`gdn_chunkwise`. On one H100 the 27B prefills 4,096 tokens in 0.8 s and
-32,768 tokens in 8.4 s, against 10.9 s and 87.9 s with the per-channel form
-it replaced. On one B200 it takes 0.6 s and 5.9 s, against 9.2 s and 74.1 s
-([ADR-054](../decisions/ADR-054-gdn-scalar-gate-prefill.md)).
-[scripts/qwen/modal_qwen38_prefill_ab.py](../../scripts/qwen/modal_qwen38_prefill_ab.py)
-measures the two forms against each other.
+`gdn_chunkwise`. On CUDA, `gdn_prefill_kernel.py` fuses the chunk recurrence
+into a Triton kernel. On one H100, Qwen3.8-27B prefill drops from 525 ms to
+152.3 ms at 1,024 tokens (3.45x) and from 1,500 ms to 580.4 ms at 4,096
+tokens (2.58x), with last-token logit slicing enabled. Earlier scalar-gate
+comparisons against the per-channel form are in
+[ADR-054](../decisions/ADR-054-gdn-scalar-gate-prefill.md) and
+[scripts/qwen/modal_qwen38_prefill_ab.py](../../scripts/qwen/modal_qwen38_prefill_ab.py).
 
 ## Decode step
 
-A one-token step attends over the whole fixed-length K/V buffer and masks
-the unwritten slots on the device, with the query heads of each KV head
-stacked on the query axis. The step therefore has no host sync and no
-data-dependent shape, and `decode_step_static` can be captured in a CUDA
-graph. On CUDA the serving scheduler replays it from the graph
-([ADR-033](../decisions/ADR-033-cuda-graph-state-cache-decode.md)), and
-each Gated DeltaNet layer runs its decode step as two fused Triton kernels
-instead of about 50 small ones
-([ADR-034](../decisions/ADR-034-fused-gdn-decode-kernel.md)). On the real
-27B on an A100 a batch-1 step takes 39.6 ms, against 110 ms for the eager
-PyTorch step and a weight-bandwidth bound of about 26 ms.
+On CUDA, each Gated DeltaNet layer runs its decode step in two fused Triton
+kernels tiled along `HEAD_V` (`BLOCK_V=32`,
+[gdn_decode_kernel.py](../../src/mini_infer/models/qwen/gdn_decode_kernel.py),
+[ADR-034](../decisions/ADR-034-fused-gdn-decode-kernel.md)), and the serving
+scheduler replays the whole step from a CUDA graph
+([ADR-033](../decisions/ADR-033-cuda-graph-state-cache-decode.md)). On one
+H100 at B=1 and 8k context, persistent pinned staging in
+`ContiguousFlashInferPlan` holds the host gap to 0.056 ms (20.85 ms wall,
+20.80 ms GPU, 99.7% GPU utilization). On one A100, a batch-1 step takes
+39.6 ms against 110 ms eager.
 
 On CUDA the full-attention layers read each row only up to its length
 instead ([contiguous_attention.py](../../src/mini_infer/cache/contiguous_attention.py)).

@@ -157,10 +157,13 @@ head_dim 128.
 
 This rules out flash-attn 2 (assumes Q/K/V head_dim symmetry) and
 FlashInfer prefill. mini-infer dispatches MLA through
-`mla_packed_attention_forward` in `cache/mla_attention.py`, which is
-a PyTorch SDPA reference path. The model class declares
-`required_attention_backend() = "torch"` so the runner forces this
-backend regardless of caller preference.
+`mla_packed_attention_forward` in `cache/mla_attention.py`. The cache stores
+post-norm `kv_latent`, prefill runs Flash SDPA over padded V heads, and
+decode runs absorbed MLA (folding `kv_b_proj` into Q and O with batched
+`torch.bmm` when key lengths match). On one H100, DeepSeek-V2-Lite speeds up
+by 16.5x on T=1k prefill (875.28 ms to 53.21 ms) and 8.91x on B=16 decode
+(528.41 ms to 59.33 ms). See
+[2026-12-02-nvidia-gpu-kernel-optimizations.md](../benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
 
 ### Interleaved RoPE
 

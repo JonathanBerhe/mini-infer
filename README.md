@@ -45,6 +45,8 @@ Each cell shows H100 / B200. The [report](docs/benchmarks/2026-11-05-model-metri
 
 Not measured, because they need more GPUs than this setup or a streaming multi-GPU loader: Kimi K3 and K3.1 Pro (2.8T), Inkling (975B), GLM-5.2 and GLM-5.3 (753B), MiniMax-M3 (428B), DeepSeek-V4-Pro, DeepSeek-V3 and Kimi-K2. The report lists the reason for each.
 
+After the 2026-11-05 baseline, three waves of NVIDIA GPU kernel updates landed on 2026-12-02. They add sliding-window CUDA graphs for Gemma 3, per-layer FlashInfer for Gemma 4, and absorbed MLA decode for DeepSeek-V2 and GLM-5.3. They also add FP8 KV-cache CUDA graphs, DSpark target verify CUDA graphs, and fused Triton kernels for GDN, Mamba-2, MSA, norms, activations, and INT8 W8A16. See the [2026-12-02 GPU optimization report](docs/benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md) for the H100 and B200 measurements.
+
 ## Quickstart
 
 You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
@@ -135,9 +137,9 @@ finally:
 | `kv_quant` | `attention_backend` | KV size vs bf16 | Hardware |
 |---|---|---|---|
 | `None` (default) | `flash_attn` or `flashinfer` | 100% | All CUDA GPUs |
-| `turbo4` | `flash_attn` | 38% | A10, A100 |
-| `turbo3` | `flash_attn` | 26% | A10, A100 |
-| `fp8` | `flashinfer` | 50% | H100, H200 |
+| `turbo4` | `flash_attn` or Triton | 38% | All CUDA GPUs |
+| `turbo3` | `flash_attn` or Triton | 26% | All CUDA GPUs |
+| `fp8` | `flashinfer` (with CUDA graphs) | 50% | H100, H200, B200 |
 | `nvfp4` | `flashinfer` | 28% | B200 |
 
 ### HTTP server

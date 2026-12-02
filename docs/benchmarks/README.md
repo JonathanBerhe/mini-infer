@@ -25,3 +25,14 @@ Each row links to the report or ADR that measured it.
 | [Decode step, 32k-token request](2026-11-06-state-cache-flashinfer.md) | Qwen3.8-27B | B200 | 3.1x faster with FlashInfer: 46.8 ms to 15.2 ms |
 | [Decode step, 2k request in a 64k buffer](2026-11-06-state-cache-flashinfer.md) | Qwen3.8-27B | B200 | 5.3x faster with FlashInfer: 79.0 ms to 14.9 ms |
 | [Decode step, 32k-token request](2026-11-06-state-cache-flashinfer.md) | Nemotron-H 30B | B200 | 1.5x faster with FlashInfer: 11.6 ms to 7.7 ms |
+| [Sliding-window CUDA graph decode, B=1 and B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Gemma 3 1B | H100 | 15.3x faster at B=1 (32.12 ms to 2.10 ms) and 14.3x at B=16 (36.93 ms to 2.58 ms) |
+| [Per-layer FlashInfer + SDPA, B=16 decode](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Gemma 4 31B | B200 | 6.77x faster decode (411.5 ms to 60.77 ms) and 2.76x faster prefill (153.9 ms to 55.70 ms) |
+| [FP8 KV-cache CUDA graph decode, B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100, B200 | 12.0x faster on H100 (127.54 ms to 10.60 ms) and 12.9x on B200 (99.83 ms to 7.74 ms) |
+| [INT8 W8A16 tiled kernel decode, B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100 | 1.22x faster (8.88 ms to 7.25 ms), faster than bf16 graph (8.92 ms) |
+| [TurboQuant `turbo3` decode, B=1](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100 | 4.23x faster (155.4 ms to 36.72 ms), host syncs down from 362 to 11 |
+| [DSpark target verify CUDA graph, 64 tokens](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-4B with DSpark | H100 | 2.92x faster (766.1 ms to 262.6 ms, 243.7 tok/s), 1.16x faster than target graph |
+| [Absorbed MLA decode and Flash SDPA prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | DeepSeek-V2-Lite | H100 | 16.5x faster prefill (875.28 ms to 53.21 ms) and 8.91x faster B=16 decode (528.41 ms to 59.33 ms) |
+| [Triton GDN chunk-recurrence prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3.8-27B | H100 | 3.45x faster at T=1k (525 ms to 152.3 ms) and 2.58x at T=4k (1,500 ms to 580.4 ms) |
+| [Triton Mamba-2 decode and SSD prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Nemotron-H 30B | H100 | 1.75x faster B=1 decode (9.52 ms to 5.43 ms) and 1.53x faster T=1k prefill (96.5 ms to 63.2 ms) |
+| [Split-KV MSA decode and FlashInfer dense](2026-12-02-nvidia-gpu-kernel-optimizations.md) | MiniMax-M3 2L | H100 | 6.10x faster B=16 decode at 4k context (50.8 ms to 8.33 ms) |
+| [Grouped MoE and zero-sync SConv](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Inkling 2L | H100 | 15.4x faster prefill (113.87 ms to 7.39 ms) and 4.04x faster B=1 decode (35.42 ms to 8.78 ms) |

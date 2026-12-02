@@ -37,13 +37,10 @@ from a Llama baseline*:
 8. **Multimodal weight filter at load time.** Vision / audio / MM
    projector / embed_vision prefixes are stripped before
    `load_state_dict`.
-9. **Model-side attention-backend override.** `head_dim=512` on full
-   layers exceeds flash-attn 2's and FlashInfer prefill's supported
-   range; the model forces the `"torch"` SDPA reference backend.
-
-This is the same conclusion vLLM and SGLang reach for Gemma 4: their
-Triton unified kernel is the answer; we use the materialized SDPA
-fallback because that's what the project's non-goal list says.
+9. Per-layer attention dispatch. Sliding layers (`head_dim=256`) run on
+   FlashInfer when available. Global layers (`head_dim=512`) exceed
+   flash-attn 2 and FlashInfer limits, so those layers run on CUDA SDPA
+   through `packed_attention_torch`.
 
 ## The map
 
@@ -61,7 +58,7 @@ fallback because that's what the project's non-goal list says.
 | Final logit softcap | `tanh(logits / 30) * 30` inside `Gemma4ForConditionalGeneration` | applied in `Gemma4ForCausalLM.forward` after `lm_head` |
 | Softmax scale 1.0 | hard-coded scale in `Gemma3Attention.forward` | `query_scale=1.0` passed into `GQAAttention` |
 | Multimodal weight filter | not applicable (HF holds vision tower separately) | `_MULTIMODAL_PREFIX_RE` in `gemma4.py:66`; filters at load time |
-| Attention backend override | not applicable (HF runs reference SDPA / Triton unified) | `Gemma4ForCausalLM.required_attention_backend()` returns `"torch"` (line near L181) |
+| Attention backend dispatch | HF runs SDPA or a Triton unified kernel | Per-layer FlashInfer on `head_dim <= 256` sliding layers and CUDA SDPA on `head_dim = 512` global layers |
 
 Bit-parity is exercised against HF transformers' `Gemma3Attention`
 (the text path Gemma 4 31B inherits in the published HF version) on
@@ -260,22 +257,17 @@ also unused and gets filtered out (the regex `_LAYER_IDX_RE` plus a
 layer-type check). This keeps the loader strict (no unexpected /
 unused keys) while still loading the same checkpoint.
 
-## Model-side attention-backend override
+## Per-layer attention dispatch
 
-`head_dim=512` on full layers is the killer detail: neither
-flash-attn 2 nor FlashInfer prefill supports head dims that large.
-Both crash or fall back silently. mini-infer's response: force the
-PyTorch SDPA reference backend at the model level.
+`head_dim=512` on global layers exceeds the limits of flash-attn 2 and
+FlashInfer. Sliding layers use `head_dim=256`, which FlashInfer supports.
 
-**Reference**: HF transformers picks between SDPA and a Triton
-unified kernel based on availability. vLLM and SGLang both ship a
-custom Triton kernel for this case.
-
-**Our code**: `Gemma4ForCausalLM.required_attention_backend()`
-returns `"torch"`. The `ModelRunner.from_pretrained` checks this hook
-and overrides `attention_backend="torch"` regardless of the caller's
-choice. Same pattern V2's MLA uses for its asymmetric Q/K vs V
-head_dim case.
+Instead of forcing `"torch"` across every layer, mini-infer dispatches per
+layer. Sliding layers call FlashInfer on CUDA, and global layers call CUDA
+SDPA through `packed_attention_torch`. On one B200, this speeds up Gemma 4
+31B decode at B=16 from 411.5 ms to 60.77 ms (6.77x) and T=1k prefill from
+153.9 ms to 55.70 ms (2.76x). See
+[2026-12-02-nvidia-gpu-kernel-optimizations.md](../benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
 
 ## Decoder layer assembly
 

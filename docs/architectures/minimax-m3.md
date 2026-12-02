@@ -186,23 +186,22 @@ suffix's selection scores against) bit-exactly; and the documented on-disk
 428B layout (`block_sparse_moe.*`, per-expert `w1/w3/w2`, block-level router
 bias) loads to the same model as HF's in-memory state_dict.
 
-## The block-sparse decode kernel (opt-in, ADR-022)
+## The block-sparse decode kernel (default on, ADR-022)
 
 The torch path pays O(context) per layer per decode step (materialize +
 dense mask + full attention). `msa_paged_decode`
-(`models/minimax_m3/msa_paged_attention.py`) reads ONLY the selected blocks from the
-paged pool: one Triton program per `(request, KV head)` computes the whole
-16-head GQA group tile with online softmax in fp32. Selection comes from the
-same `select_cached` routine that builds the oracle's mask, so the two paths
-cannot disagree about WHICH tokens are attended, only about float rounding.
+(`models/minimax_m3/msa_paged_attention.py`) reads only the selected blocks
+from the paged pool. Selection comes from the same `select_cached` routine
+that builds the oracle mask, so both paths attend to the same tokens.
 
-Measured (A10, bf16, M3 head geometry; details in
-[2026-07-03-msa-decode-kernel.md](../benchmarks/2026-07-03-msa-decode-kernel.md)):
-parity cosine 1.000 vs the reference with a bit-identical sparsity probe;
-attention-op speedup 2.3x at 1K context to 105.9x at 64K; end-to-end on a
-114M synthetic model 0.95x (host overhead dominates at toy scale). Per the
-V4-decode-kernel lesson the flag ships OFF; the real-model end-to-end A/B is
-the ship gate.
+After vectorizing pool-entry preparation (`_selected_pool_entries_batched`),
+adding BF16 tensor-core PV matmuls and Split-KV parallelism in
+`msa_paged_decode_triton`, and routing dense layers (0 to 2) through
+FlashInfer, `use_decode_kernel=True` ships on by default (with TP head
+slicing). On one H100, the Triton MSA decode op drops from 15.89 ms to
+0.625 ms at B=16 and 1k context (25.4x), and a 2-layer MiniMax-M3 decode
+step at B=16 and 4k context drops from 50.8 ms to 8.33 ms (6.10x). See
+[2026-12-02-nvidia-gpu-kernel-optimizations.md](../benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
 
 ## Parity ladder (how correctness was established)
 
@@ -228,15 +227,15 @@ than the architecture).
    gate runs the pre-quantized (block-FP8 experts) staging via the streaming
    shard loader (`load_weights_streaming`).
 
-## What's still open
+## What is still open
 
-- The real-428B gate PASSED (coherent reasoning output, 4-rank TP/EP
-  consistency, block-FP8-resident experts on 4x H200; see
-  [2026-07-03-minimax-m3-428b-gate.md](../benchmarks/2026-07-03-minimax-m3-428b-gate.md)),
-  and the kernel A/B on it came back 0.98x token-identical at 16K, settling
-  the decode kernel as off by default (ADR-022).
-- A block-sparse PREFILL kernel (the reference's CSR KV-outer path); the
-  materialized torch path is the only prefill today.
-- The index branch stays O(context) per decode step (full re-score); an
+- The real-428B gate passed (coherent reasoning output, 4-rank TP/EP
+  consistency, block-FP8-resident experts on 4x H200, see
+  [2026-07-03-minimax-m3-428b-gate.md](../benchmarks/2026-07-03-minimax-m3-428b-gate.md)).
+  The Split-KV Triton decode kernel (`use_decode_kernel=True`) now ships on
+  by default after the 2026-12-02 H100 speedups.
+- A block-sparse prefill kernel (the reference CSR KV-outer path). The
+  materialized torch path is the only sparse prefill today.
+- The index branch stays O(context) per decode step (full re-score). An
   incremental scoring scheme is the next lever if a long-context profile
   shows it dominating.

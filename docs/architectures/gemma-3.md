@@ -81,9 +81,12 @@ homogeneous KV (same `(num_kv_heads, head_dim)` for both types — this
 is what makes Gemma 3 simpler than Gemma 4), and the attention
 dispatcher applies the window mask only on sliding layers.
 
-Unlike Gemma 4, **the `(num_kv_heads, head_dim)` is the same** on
-both layer types. The only difference is the attention pattern (windowed
-vs full) and the RoPE theta.
+Unlike Gemma 4, the `(num_kv_heads, head_dim)` shape is the same on both
+layer types. The only difference is the attention pattern (windowed vs full)
+and the RoPE theta. On CUDA with FlashInfer, `PagedDecodeGraph` plans each
+distinct sliding window size in its own workspace so Gemma 3 captures full
+decode CUDA graphs. With fused Triton `GemmaRMSNorm` and `GeGLU`, Gemma 3 1B
+decode on one H100 drops from 32.12 ms eager to 2.10 ms in the graph at B=1.
 
 ## Dual RoPE with same head_dim, different theta
 
