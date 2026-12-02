@@ -49,6 +49,8 @@ Not measured, because they need more GPUs than this setup or a streaming multi-G
 
 The runs below used native TorchTPU (`torch_tpu`), Pallas paged attention (`tpu_pallas`), and static shape buckets (`torch.compile(backend="tpu")`) on Spot Google Cloud TPUs in bf16. The backend supports sliding-window attention, absorbed MLA, static-shape MoE dispatch, hybrid state-cache decode, and async `DeviceTokens`. Full tables, page-size sweeps, and XProf traces are in [docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md](docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md) and [docs/benchmarks/2026-12-02-torchtpu-model-coverage.md](docs/benchmarks/2026-12-02-torchtpu-model-coverage.md).
 
+Real Hugging Face checkpoints:
+
 | Model | Hardware | Context | Batch 1 (tok/s) | Batch 16 (tok/s) | Batch 32 (tok/s) |
 |---|---|---|---|---|---|
 | Qwen2.5-0.5B | 1x TPU v5e (`v5litepod-1`, `bs=16`) | Short | 393.7 | 5,169.2 | 7,338.7 |
@@ -57,6 +59,18 @@ The runs below used native TorchTPU (`torch_tpu`), Pallas paged attention (`tpu_
 | Qwen2.5-7B | 4x TPU v5e (`v5litepod-4`, `TP=4`, `bs=16`) | Short | 180.2 | 2,602.6 | 4,620.0 |
 | Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | Short | 145.5 | 3,003.5 | 5,928.2 |
 | Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | 1,024 / 2,048 | 145.5 / 144.5 | 2,935.8 / 2,305.1 | 4,423.5 / 3,017.9 |
+
+Additional architecture coverage on Spot `v5litepod-1` (compact 2-layer to 4-layer bf16 instances so every kernel path fits on one 16 GB chip):
+
+| Architecture | TPU path | Step 0 / Step 5 cos vs eager | Batch 1 (ms / tok/s) | Batch 32 (ms / tok/s) | Speedup vs eager (b=1) |
+|---|---|---|---|---|---|
+| Gemma 4 (`hd=256` SWA + `hd=512` full) | `TpuCompiledDecode` + Pallas SWA | 0.999987 / 0.999987 | 0.97 / 1,035.7 | 1.41 / 22,757.7 | 282.9x |
+| Mixtral MoE (8 experts, top-2) | `TpuCompiledDecode` + static MoE | 0.999992 / 0.999993 | 0.79 / 1,263.1 | 0.89 / 36,094.8 | 292.6x |
+| DeepSeek-V2 MLA (`kv_lora=512`, 16H, 16E) | `TpuCompiledDecode` + Pallas MLA + static MoE | 0.999994 / 0.999994 | 0.81 / 1,232.5 | 0.89 / 35,815.7 | 1,883.7x |
+| Qwen3.5 hybrid (GDN + full attn) | `TpuCompiledStateDecode` | 1.000001 / 1.000001 | 0.60 / 1,677.5 | 0.60 / 53,035.2 | 168.7x |
+| Nemotron-H hybrid (Mamba2 + MoE + attn) | `TpuCompiledStateDecode` + static MoE | 0.999999 / 0.999998 | 0.56 / 1,794.5 | 0.56 / 57,226.0 | 105.0x |
+| DeepSeek-V4 hybrid (SWA + HCA + CSA + MoE) | `TpuCompiledStateDecode` + static MoE | 0.999993 / 0.999992 | 0.70 / 1,437.3 | 0.70 / 46,025.3 | 422.1x |
+| Kimi Linear hybrid (KDA + MLA + MoE) | `TpuCompiledStateDecode` + static MoE | 0.999986 / 0.999987 | 0.61 / 1,628.4 | 0.63 / 50,778.2 | 192.3x |
 
 ## Quickstart
 
@@ -143,12 +157,14 @@ finally:
     scheduler.stop()
 ```
 
+On Google Cloud TPU, `ModelRunner.from_pretrained(..., tpu_compile=True)` selects `device="tpu"`, `bfloat16`, `tpu_pallas`, and static compiled decode automatically. For hybrid state-cache models (`Qwen3.5`, `Nemotron-H`, `DeepSeek-V4`, `Kimi Linear`, `Kimi K3`), pass `tpu_compile=True` to `StateCacheContinuousScheduler` to enable static compiled decode.
+
 ### KV-cache modes
 
 | `kv_quant` | `attention_backend` | KV size vs bf16 | Hardware |
 |---|---|---|---|
 | `None` (default) | `flash_attn` or `flashinfer` | 100% | All CUDA GPUs |
-| `None` | `tpu_pallas` (`heads_first`) | 100% | Google TPU v5e, v6e |
+| `None` | `tpu_pallas` (`heads_first`: full, SWA, MLA) | 100% | Google TPU v5e, v6e |
 | `turbo4` | `flash_attn` | 38% | A10, A100 |
 | `turbo3` | `flash_attn` | 26% | A10, A100 |
 | `fp8` | `flashinfer` | 50% | H100, H200 |
