@@ -16,6 +16,7 @@ oracle for any future fast kernel.
 from __future__ import annotations
 
 import torch
+from torch.nn import functional
 
 
 def mla_packed_attention_forward(
@@ -94,7 +95,34 @@ def mla_packed_attention_forward(
         q_b = q[q_start:q_end]
         k_b = k[k_start:k_end]
         v_b = v[k_start:k_end]
-        # fp32 attention math for numerical stability.
+        qk_dim = q_b.shape[2]
+        v_dim = v_b.shape[2]
+        # Dense CUDA bf16/fp16 path: pad V to qk_dim so PyTorch SDPA runs FlashAttention.
+        if (
+            dsa_topk is None
+            and q.is_cuda
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and qk_dim >= v_dim
+        ):
+            q_4d = q_b.transpose(0, 1).unsqueeze(0)
+            k_4d = k_b.transpose(0, 1).unsqueeze(0)
+            v_pad = functional.pad(v_b, (0, qk_dim - v_dim)) if qk_dim > v_dim else v_b
+            v_4d = v_pad.transpose(0, 1).unsqueeze(0)
+            if q_len == k_len:
+                sdpa_out = functional.scaled_dot_product_attention(
+                    q_4d, k_4d, v_4d, is_causal=True, scale=softmax_scale
+                )
+            else:
+                q_offset = k_len - q_len
+                q_abs_positions = torch.arange(q_len, device=q.device) + q_offset
+                k_positions = torch.arange(k_len, device=q.device)
+                valid_mask = k_positions[None, :] <= q_abs_positions[:, None]
+                sdpa_out = functional.scaled_dot_product_attention(
+                    q_4d, k_4d, v_4d, attn_mask=valid_mask, scale=softmax_scale
+                )
+            out[q_start:q_end] = sdpa_out[0, :, :, :v_dim].transpose(0, 1)
+            continue
+        # fp32 attention math for CPU reference and DSA sparse mask.
         scores = torch.einsum("qhd,khd->qhk", q_b.float(), k_b.float()) * softmax_scale
         # DSA sparse mask: keep only the indexer-selected keys per query
         # (-inf elsewhere), broadcast over heads, before the causal mask.

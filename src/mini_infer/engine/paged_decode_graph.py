@@ -51,8 +51,8 @@ def paged_decode_graph_blocker(
     # backend, which reads the step lengths on the host and cannot replay.
     if effective_attention_backend("flashinfer", device, block_pool.kv_quant) != "flashinfer":
         return f"the {name} needs FlashInfer, which this process cannot import"
-    if block_pool.kv_quant is not None:
-        return f"the {name} writes the uncompressed KV pool only"
+    if block_pool.kv_quant not in (None, "fp8"):
+        return f"the {name} writes uncompressed or fp8 KV pools only"
     if any(spec != "full" for spec in block_pool.layer_attention):
         return f"the {name} plans one attention call per step, so every layer must be full"
     shapes = {

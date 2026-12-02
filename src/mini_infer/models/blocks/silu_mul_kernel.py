@@ -39,6 +39,12 @@ except ImportError:  # a Triton build without the CUDA extras
 
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLOCK = 1024
+_SMALL_ROW_BLOCK = 256
+_ACCURATE_EXP = os.environ.get("TRITON_INTERPRET") != "1"
+
+
+def _block_for_rows(n_rows: int) -> int:
+    return _SMALL_ROW_BLOCK if n_rows <= 4 else _BLOCK
 
 
 def silu_mul_rows(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -90,6 +96,127 @@ if _TRITON_AVAILABLE:
         tl.store(out_ptr + row * n_cols + cols, (silu * up).to(out_ty), mask=ok)
 
 
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _clamped_swiglu_kernel(  # type: ignore[no-untyped-def]
+        gate_ptr,
+        up_ptr,
+        out_ptr,
+        n_cols,
+        stride_gate,
+        stride_up,
+        limit,
+        BLOCK: tl.constexpr,
+        ACCURATE_EXP: tl.constexpr,
+    ) -> None:
+        """Compute `silu(clamp(gate, max=limit)) * clamp(up, -limit, limit)`."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        ok = cols < n_cols
+        out_ty = out_ptr.dtype.element_ty
+        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=ok, other=0.0).to(tl.float32)
+        up = tl.load(up_ptr + row * stride_up + cols, mask=ok, other=0.0).to(tl.float32)
+        g = tl.minimum(gate, limit).to(out_ty).to(tl.float32)
+        u = tl.minimum(tl.maximum(up, -limit), limit).to(out_ty).to(tl.float32)
+        exp_neg = libdevice.exp(-g) if ACCURATE_EXP else tl.exp(-g)
+        silu = tl.div_rn(g, 1.0 + exp_neg).to(out_ty).to(tl.float32)
+        tl.store(out_ptr + row * n_cols + cols, (silu * u).to(out_ty), mask=ok)
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _swigluoai_kernel(  # type: ignore[no-untyped-def]
+        gate_ptr,
+        up_ptr,
+        out_ptr,
+        n_cols,
+        stride_gate,
+        stride_up,
+        alpha,
+        limit,
+        BLOCK: tl.constexpr,
+        ACCURATE_EXP: tl.constexpr,
+    ) -> None:
+        """Compute `(clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g)`."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        ok = cols < n_cols
+        out_ty = out_ptr.dtype.element_ty
+        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=ok, other=0.0).to(tl.float32)
+        up = tl.load(up_ptr + row * stride_up + cols, mask=ok, other=0.0).to(tl.float32)
+        g = tl.minimum(gate, limit).to(out_ty).to(tl.float32)
+        u = tl.minimum(tl.maximum(up, -limit), limit).to(out_ty).to(tl.float32)
+        u_plus = (u + 1.0).to(out_ty).to(tl.float32)
+        ag = (alpha * g).to(out_ty).to(tl.float32)
+        exp_neg = libdevice.exp(-ag) if ACCURATE_EXP else tl.exp(-ag)
+        sig = tl.div_rn(1.0, 1.0 + exp_neg).to(out_ty).to(tl.float32)
+        ug = (u_plus * g).to(out_ty).to(tl.float32)
+        tl.store(out_ptr + row * n_cols + cols, (ug * sig).to(out_ty), mask=ok)
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _situ_kernel(  # type: ignore[no-untyped-def]
+        gate_ptr,
+        up_ptr,
+        out_ptr,
+        n_cols,
+        stride_gate,
+        stride_up,
+        beta,
+        inv_beta,
+        linear_beta,
+        inv_linear_beta,
+        HAS_LINEAR_BETA: tl.constexpr,
+        BLOCK: tl.constexpr,
+        ACCURATE_EXP: tl.constexpr,
+    ) -> None:
+        """Compute Kimi K3 SiTU-GLU in fp32 and store in output dtype."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        ok = cols < n_cols
+        out_ty = out_ptr.dtype.element_ty
+        g = tl.load(gate_ptr + row * stride_gate + cols, mask=ok, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + row * stride_up + cols, mask=ok, other=0.0).to(tl.float32)
+        if ACCURATE_EXP:
+            tanh_g = libdevice.tanh(g * inv_beta)
+            sig_g = tl.div_rn(1.0, 1.0 + libdevice.exp(-g))
+        else:
+            e2 = tl.exp(2.0 * g * inv_beta)
+            tanh_g = (e2 - 1.0) / (e2 + 1.0)
+            sig_g = 1.0 / (1.0 + tl.exp(-g))
+        a = beta * tanh_g * sig_g
+        if HAS_LINEAR_BETA:
+            if ACCURATE_EXP:
+                u = linear_beta * libdevice.tanh(u * inv_linear_beta)
+            else:
+                eu = tl.exp(2.0 * u * inv_linear_beta)
+                u = linear_beta * ((eu - 1.0) / (eu + 1.0))
+        tl.store(out_ptr + row * n_cols + cols, (a * u).to(out_ty), mask=ok)
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _gelu_mul_kernel(  # type: ignore[no-untyped-def]
+        gate_ptr,
+        up_ptr,
+        out_ptr,
+        n_cols,
+        stride_gate,
+        stride_up,
+        BLOCK: tl.constexpr,
+        ACCURATE_EXP: tl.constexpr,
+    ) -> None:
+        """Compute `gelu_tanh(gate) * up` in one launch."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        ok = cols < n_cols
+        out_ty = out_ptr.dtype.element_ty
+        g = tl.load(gate_ptr + row * stride_gate + cols, mask=ok, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + row * stride_up + cols, mask=ok, other=0.0).to(tl.float32)
+        inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)
+        if ACCURATE_EXP:
+            t = libdevice.tanh(inner)
+        else:
+            e2 = tl.exp(2.0 * inner)
+            t = (e2 - 1.0) / (e2 + 1.0)
+        gelu = (0.5 * g * (1.0 + t)).to(out_ty).to(tl.float32)
+        tl.store(out_ptr + row * n_cols + cols, (gelu * u).to(out_ty), mask=ok)
+
+
 def fused_silu_mul(
     gate_rows: torch.Tensor, up_rows: torch.Tensor, shape: torch.Size
 ) -> torch.Tensor:
@@ -104,15 +231,134 @@ def fused_silu_mul(
     out = torch.empty(shape, dtype=gate_rows.dtype, device=gate_rows.device)
     if n_rows == 0:
         return out
-    _silu_mul_kernel[(n_rows, triton.cdiv(n_cols, _BLOCK))](
+    block = _block_for_rows(n_rows)
+    _silu_mul_kernel[(n_rows, triton.cdiv(n_cols, block))](
         gate_rows,
         up_rows,
         out,
         n_cols,
         gate_rows.stride(0),
         up_rows.stride(0),
-        BLOCK=_BLOCK,
-        ACCURATE_EXP=os.environ.get("TRITON_INTERPRET") != "1",
+        BLOCK=block,
+        ACCURATE_EXP=_ACCURATE_EXP,
+        num_warps=4,
+    )
+    return out
+
+
+def fused_clamped_swiglu(
+    gate_rows: torch.Tensor, up_rows: torch.Tensor, shape: torch.Size, limit: float
+) -> torch.Tensor:
+    """Run DeepSeek-V4 clamped SwiGLU in one Triton launch."""
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("fused_clamped_swiglu needs Triton")
+    n_rows, n_cols = gate_rows.shape
+    out = torch.empty(shape, dtype=gate_rows.dtype, device=gate_rows.device)
+    if n_rows == 0:
+        return out
+    block = _block_for_rows(n_rows)
+    _clamped_swiglu_kernel[(n_rows, triton.cdiv(n_cols, block))](
+        gate_rows,
+        up_rows,
+        out,
+        n_cols,
+        gate_rows.stride(0),
+        up_rows.stride(0),
+        float(limit),
+        BLOCK=block,
+        ACCURATE_EXP=_ACCURATE_EXP,
+        num_warps=4,
+    )
+    return out
+
+
+def fused_swigluoai(
+    gate_rows: torch.Tensor,
+    up_rows: torch.Tensor,
+    shape: torch.Size,
+    alpha: float,
+    limit: float,
+) -> torch.Tensor:
+    """Run MiniMax-M3 swigluoai in one Triton launch."""
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("fused_swigluoai needs Triton")
+    n_rows, n_cols = gate_rows.shape
+    out = torch.empty(shape, dtype=gate_rows.dtype, device=gate_rows.device)
+    if n_rows == 0:
+        return out
+    block = _block_for_rows(n_rows)
+    _swigluoai_kernel[(n_rows, triton.cdiv(n_cols, block))](
+        gate_rows,
+        up_rows,
+        out,
+        n_cols,
+        gate_rows.stride(0),
+        up_rows.stride(0),
+        float(alpha),
+        float(limit),
+        BLOCK=block,
+        ACCURATE_EXP=_ACCURATE_EXP,
+        num_warps=4,
+    )
+    return out
+
+
+def fused_situ(
+    gate_rows: torch.Tensor,
+    up_rows: torch.Tensor,
+    shape: torch.Size,
+    beta: float,
+    linear_beta: float | None,
+) -> torch.Tensor:
+    """Run Kimi K3 SiTU-GLU in one Triton launch."""
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("fused_situ needs Triton")
+    n_rows, n_cols = gate_rows.shape
+    out = torch.empty(shape, dtype=gate_rows.dtype, device=gate_rows.device)
+    if n_rows == 0:
+        return out
+    block = _block_for_rows(n_rows)
+    has_lin = linear_beta is not None
+    lin_b = float(linear_beta) if linear_beta is not None else 1.0
+    _situ_kernel[(n_rows, triton.cdiv(n_cols, block))](
+        gate_rows,
+        up_rows,
+        out,
+        n_cols,
+        gate_rows.stride(0),
+        up_rows.stride(0),
+        float(beta),
+        1.0 / float(beta),
+        lin_b,
+        1.0 / lin_b,
+        HAS_LINEAR_BETA=has_lin,
+        BLOCK=block,
+        ACCURATE_EXP=_ACCURATE_EXP,
+        num_warps=4,
+    )
+    return out
+
+
+def fused_gelu_mul(
+    gate_rows: torch.Tensor, up_rows: torch.Tensor, shape: torch.Size
+) -> torch.Tensor:
+    """Run Gemma GeGLU (`gelu_tanh(gate) * up`) in one Triton launch."""
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("fused_gelu_mul needs Triton")
+    n_rows, n_cols = gate_rows.shape
+    out = torch.empty(shape, dtype=gate_rows.dtype, device=gate_rows.device)
+    if n_rows == 0:
+        return out
+    block = _block_for_rows(n_rows)
+    _gelu_mul_kernel[(n_rows, triton.cdiv(n_cols, block))](
+        gate_rows,
+        up_rows,
+        out,
+        n_cols,
+        gate_rows.stride(0),
+        up_rows.stride(0),
+        BLOCK=block,
+        ACCURATE_EXP=_ACCURATE_EXP,
         num_warps=4,
     )
     return out

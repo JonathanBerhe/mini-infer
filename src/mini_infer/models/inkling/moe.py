@@ -30,7 +30,9 @@ import torch
 from torch import nn
 from torch.nn import functional
 
-from mini_infer.models.blocks.moe.mixtral_moe import MixtralExpert
+from mini_infer.models.blocks.activations import swiglu
+from mini_infer.models.blocks.moe.grouped_experts import supports_grouped_experts
+from mini_infer.models.blocks.moe.mixtral_moe import MixtralExpert, PackedSwigluExperts
 
 
 class InklingDenseMLP(nn.Module):
@@ -44,7 +46,7 @@ class InklingDenseMLP(nn.Module):
         self.global_scale = nn.Parameter(torch.ones(1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out: torch.Tensor = self.down_proj(functional.silu(self.gate_proj(x)) * self.up_proj(x))
+        out: torch.Tensor = self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
         return out * self.global_scale
 
 
@@ -117,10 +119,12 @@ class InklingMoE(nn.Module):
         route_scale: float,
     ) -> None:
         super().__init__()
+        self.n_routed_experts = n_routed_experts
         self.gate = InklingGate(hidden_size, n_routed_experts, n_shared_experts, top_k, route_scale)
         self.experts = nn.ModuleList(
             MixtralExpert(hidden_size, moe_intermediate_size) for _ in range(n_routed_experts)
         )
+        self._expert_pack: PackedSwigluExperts | None = None
         self.shared_experts = nn.ModuleList(
             MixtralExpert(hidden_size, moe_intermediate_size) for _ in range(n_shared_experts)
         )
@@ -130,20 +134,30 @@ class InklingMoE(nn.Module):
         flat = hidden_states.reshape(-1, input_shape[-1])
         topk_weights, topk_indices, shared_gammas = self.gate(flat)
 
-        routed_out = torch.zeros_like(flat)
-        for expert_idx, expert in enumerate(self.experts):
-            token_idx, top_k_pos = torch.where(topk_indices == expert_idx)
-            if token_idx.numel() == 0:
-                continue
-            expert_out = expert(flat[token_idx]) * topk_weights[token_idx, top_k_pos, None]
-            routed_out.index_add_(0, token_idx, expert_out.to(routed_out.dtype))
+        if supports_grouped_experts(flat.device, dtype=flat.dtype):
+            self._expert_pack = PackedSwigluExperts.current(self._expert_pack, self.experts)
+            routed_out = self._expert_pack.run(
+                flat,
+                topk_indices,
+                topk_weights.to(flat.dtype),
+                num_experts=self.n_routed_experts,
+                expert_start=0,
+            )
+        else:
+            routed_out = torch.zeros_like(flat)
+            for expert_idx, expert in enumerate(self.experts):
+                token_idx, top_k_pos = torch.where(topk_indices == expert_idx)
+                if token_idx.numel() == 0:
+                    continue
+                expert_out = expert(flat[token_idx]) * topk_weights[token_idx, top_k_pos, None]
+                routed_out.index_add_(0, token_idx, expert_out.to(routed_out.dtype))
 
         # Shared experts: gamma scales the activated intermediate; the
         # cross-expert sum runs in fp32 (HF: `down.float().sum(dim=0)`).
         shared_out = torch.zeros(flat.shape, dtype=torch.float32, device=flat.device)
         for shared_idx, module in enumerate(self.shared_experts):
             expert = cast(MixtralExpert, module)
-            activated = functional.silu(expert.w1(flat)) * expert.w3(flat)
+            activated = swiglu(expert.w1(flat), expert.w3(flat))
             activated = activated * shared_gammas[:, shared_idx, None]
             shared_out += expert.w2(activated).float()
 

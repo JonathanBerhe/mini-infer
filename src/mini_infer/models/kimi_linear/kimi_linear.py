@@ -86,6 +86,7 @@ from mini_infer.models.base import BaseCausalLM, KVCacheDims
 from mini_infer.models.blocks.activations import GateUpActivation, situ_activation, swiglu
 from mini_infer.models.blocks.kda import (
     causal_conv1d_prefill,
+    causal_conv1d_step,
     gated_rmsnorm,
     kda_chunkwise,
     kda_gate,
@@ -486,12 +487,32 @@ class _KimiDeltaAttention(nn.Module):
         updated, which serves prefill, chunked prefill, and decode alike.
         """
         batch, seq_len, _ = x.shape
-        conv_q = layer_state.conv_q if layer_state is not None else None
-        conv_k = layer_state.conv_k if layer_state is not None else None
-        conv_v = layer_state.conv_v if layer_state is not None else None
-        q_raw, new_conv_q = causal_conv1d_prefill(self.q_proj(x), self.q_conv1d.weight, conv_q)
-        k_raw, new_conv_k = causal_conv1d_prefill(self.k_proj(x), self.k_conv1d.weight, conv_k)
-        v_raw, new_conv_v = causal_conv1d_prefill(self.v_proj(x), self.v_conv1d.weight, conv_v)
+        if seq_len == 1 and layer_state is not None:
+            q_step, new_conv_q = causal_conv1d_step(
+                self.q_proj(x)[:, 0], self.q_conv1d.weight, layer_state.conv_q
+            )
+            k_step, new_conv_k = causal_conv1d_step(
+                self.k_proj(x)[:, 0], self.k_conv1d.weight, layer_state.conv_k
+            )
+            v_step, new_conv_v = causal_conv1d_step(
+                self.v_proj(x)[:, 0], self.v_conv1d.weight, layer_state.conv_v
+            )
+            q_raw = q_step.unsqueeze(1)
+            k_raw = k_step.unsqueeze(1)
+            v_raw = v_step.unsqueeze(1)
+        else:
+            conv_q = layer_state.conv_q if layer_state is not None else None
+            conv_k = layer_state.conv_k if layer_state is not None else None
+            conv_v = layer_state.conv_v if layer_state is not None else None
+            q_raw, new_conv_q = causal_conv1d_prefill(
+                self.q_proj(x), self.q_conv1d.weight, conv_q
+            )
+            k_raw, new_conv_k = causal_conv1d_prefill(
+                self.k_proj(x), self.k_conv1d.weight, conv_k
+            )
+            v_raw, new_conv_v = causal_conv1d_prefill(
+                self.v_proj(x), self.v_conv1d.weight, conv_v
+            )
 
         gate_features = self.f_b_proj(self.f_a_proj(x))
         if self.gate_lower_bound is None:
@@ -603,14 +624,14 @@ class _KimiMlaAttention(nn.Module):
             self.q_proj = nn.Linear(hidden, self.num_heads * self.qk_head_dim, bias=False)
         else:
             self.q_a_proj = nn.Linear(hidden, self.q_lora_rank, bias=False)
-            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=_LATENT_NORM_EPS)
+            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=_LATENT_NORM_EPS, fused=True)
             self.q_b_proj = nn.Linear(
                 self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False
             )
         self.kv_a_proj_with_mqa = nn.Linear(
             hidden, self.kv_lora_rank + self.qk_rope_head_dim, bias=False
         )
-        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=_LATENT_NORM_EPS)
+        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=_LATENT_NORM_EPS, fused=True)
         self.kv_b_proj = nn.Linear(
             self.kv_lora_rank,
             self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -747,18 +768,26 @@ class _KimiMlaAttention(nn.Module):
         shapes and result as `_attend_decompressed`; the math runs in fp32
         and the output rounds to the query dtype once.
         """
-        w_kv = self.kv_b_proj.weight.float().view(
+        # Keep bf16/fp16 Tensor Core matmuls on CUDA; use fp32 on CPU for exact parity.
+        compute_dtype = (
+            queries.dtype
+            if queries.is_cuda and queries.dtype in (torch.bfloat16, torch.float16)
+            else torch.float32
+        )
+        w_kv = self.kv_b_proj.weight.to(dtype=compute_dtype).view(
             self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
         )
         w_uk, w_uv = torch.split(w_kv, [self.qk_nope_head_dim, self.v_head_dim], dim=1)
         q_nope, q_rope = torch.split(
-            queries.float(), [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            queries.to(dtype=compute_dtype), [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
         q_absorbed = torch.cat([torch.einsum("bqhd,hdc->bqhc", q_nope, w_uk), q_rope], dim=-1)
-        rows = kv_hist.float()
-        scores = torch.einsum("bqhc,bkc->bhqk", q_absorbed, rows) * self.softmax_scale
+        rows = kv_hist.to(dtype=compute_dtype)
+        scores = (
+            torch.einsum("bqhc,bkc->bhqk", q_absorbed, rows).float() * self.softmax_scale
+        )
         scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
-        weights = scores.softmax(dim=-1)
+        weights = scores.softmax(dim=-1).to(dtype=compute_dtype)
         latent_out = torch.einsum("bhqk,bkc->bqhc", weights, rows[..., : self.kv_lora_rank])
         return torch.einsum("bqhc,hdc->bqhd", latent_out, w_uv).to(queries.dtype)
 
@@ -868,7 +897,9 @@ class _KimiMoe(nn.Module):
             self.routed_expert_down_proj = nn.Linear(cfg.hidden_size, self.latent_size, bias=False)
             self.routed_expert_up_proj = nn.Linear(self.latent_size, cfg.hidden_size, bias=False)
             if cfg.latent_moe_use_norm:
-                self.routed_expert_norm = RMSNorm(self.latent_size, eps=cfg.rms_norm_eps)
+                self.routed_expert_norm = RMSNorm(
+                    self.latent_size, eps=cfg.rms_norm_eps, fused=True
+                )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         input_shape = x.shape
@@ -941,8 +972,8 @@ class _KimiDecoderLayer(nn.Module):
         self.layer_idx = layer_idx
         self.is_kda = cfg.is_kda_layer(layer_idx)
         self.rms_norm_eps = cfg.rms_norm_eps
-        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.self_attn: nn.Module = (
             _KimiDeltaAttention(cfg, layer_idx)
             if self.is_kda
@@ -1036,7 +1067,7 @@ class _KimiInnerModel(nn.Module):
         self.layers = nn.ModuleList(
             [_KimiDecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers)]
         )
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         if cfg.attn_res_block_size is not None:
             self.output_attn_res_norm = AttnResQueryNorm(cfg.hidden_size)
             self.output_attn_res_proj = nn.Linear(cfg.hidden_size, 1, bias=False)

@@ -27,7 +27,13 @@ from functools import partial
 import torch
 from torch.nn import functional
 
-from mini_infer.models.blocks.silu_mul_kernel import fused_silu_mul, silu_mul_rows
+from mini_infer.models.blocks.silu_mul_kernel import (
+    fused_clamped_swiglu,
+    fused_silu_mul,
+    fused_situ,
+    fused_swigluoai,
+    silu_mul_rows,
+)
 
 # A gate-up combiner: (gate_proj(x), up_proj(x)) -> gated activation.
 GateUpActivation = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -54,6 +60,9 @@ def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor, *, limit: float) -> tor
     `gate` only from above, `up` symmetrically. `limit` must be positive;
     callers keep plain `swiglu` for a limit of 0 (no clamp).
     """
+    rows = silu_mul_rows(gate, up)
+    if rows is not None:
+        return fused_clamped_swiglu(*rows, gate.shape, limit)
     return functional.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
 
 
@@ -80,6 +89,9 @@ def swigluoai(
     term is `g * sigmoid(alpha * g)`, a SiLU with a temperature `alpha`). Defaults
     `alpha=1.702`, `limit=7.0` are M3's config values.
     """
+    rows = silu_mul_rows(gate, up)
+    if rows is not None:
+        return fused_swigluoai(*rows, gate.shape, alpha, limit)
     g = gate.clamp(max=limit)
     u = up.clamp(min=-limit, max=limit)
     return (u + 1.0) * g * torch.sigmoid(alpha * g)
@@ -99,6 +111,9 @@ def situ(
     the gate's SiLU to `(-beta, beta)`; `linear_beta` bounds the up branch
     the same way. K3 ships `beta = 4.0`, `linear_beta = 25.0`.
     """
+    rows = silu_mul_rows(gate, up)
+    if rows is not None:
+        return fused_situ(*rows, gate.shape, beta, linear_beta)
     g = gate.float()
     u = up.float()
     a = beta * torch.tanh(g / beta) * torch.sigmoid(g)

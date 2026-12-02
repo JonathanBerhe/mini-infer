@@ -1098,8 +1098,8 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         padding_rows = step.rows - total
         if padding_rows and not padding_slots:
             raise ValueError(f"{padding_rows} padding rows but no padding slot to hold them")
-        if self._pool.kv_quant is not None:
-            raise RuntimeError("the static step writes the uncompressed KV pool only")
+        if self._pool.kv_quant not in (None, "fp8"):
+            raise RuntimeError("the static step writes uncompressed or fp8 KV pools only")
         if self._static_step is not None:
             raise RuntimeError("a static step is already in progress")
         if step.copy_done is not None:
@@ -1179,9 +1179,44 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         """Write one layer's new K/V of a static step through its fixed index."""
         step = self._static_step
         assert step is not None
+        if self._pool.kv_quant == "fp8":
+            self._write_fp8_rows(
+                layer_idx, packed_k, packed_v, step.write_block_ids, step.write_slots
+            )
+            return
         k_pool, v_pool = self._pool.storage_for_layer(layer_idx)
         k_pool[step.write_block_ids, step.write_slots] = packed_k.to(k_pool.dtype)
         v_pool[step.write_block_ids, step.write_slots] = packed_v.to(v_pool.dtype)
+
+    def _write_fp8_rows(
+        self,
+        layer_idx: int,
+        packed_k: torch.Tensor,
+        packed_v: torch.Tensor,
+        block_ids: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> None:
+        """Quantize packed K/V to e4m3 and scatter into `_fp8_storage` with cached host scales."""
+        pool = self._pool
+        assert pool._fp8_storage is not None
+        assert pool._fp8_scales is not None
+        assert pool._fp8_scales_initialized is not None
+
+        fp8_max = 448.0  # max representable value for float8_e4m3fn
+        layer_scales = pool._fp8_scales_host[layer_idx]
+        for kv_idx, packed in ((0, packed_k), (1, packed_v)):
+            scale = layer_scales[kv_idx]
+            if scale is None:
+                abs_max = float(packed.abs().max().to(torch.float32).item())
+                scale = max(abs_max, 1e-6) / fp8_max
+                pool._fp8_scales[layer_idx, kv_idx].fill_(scale)
+                pool._fp8_scales_initialized[layer_idx, kv_idx] = True
+                layer_scales[kv_idx] = scale
+
+            quantized = (
+                (packed.to(torch.float32) / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+            )
+            pool._fp8_storage[layer_idx, kv_idx, block_ids, slots] = quantized
 
     def _write_packed_kv_fp8(
         self,
@@ -1190,55 +1225,12 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         packed_v: torch.Tensor,
         cu_seqlens_q_new: torch.Tensor,
     ) -> None:
-        """FP8 e4m3fn write path: per-tensor scale set on first append,
-        then used to quantize new K/V tokens before storing in the paged
-        cache.
-
-        FlashInfer's `run()` takes `k_scale` / `v_scale` as Python
-        floats (per-tensor), not per-head tensors, so the quant side
-        also has to use a single scalar per layer per side — otherwise
-        the dequant during attention won't round-trip. We compute the
-        scalar from the abs-max of the first batch's K (or V) and fill
-        every head slot with it (the per-head storage layout is kept
-        for forward compatibility with a future per-head FlashInfer
-        path).
-        """
-        pool = self._pool
-        assert pool._fp8_storage is not None
-        assert pool._fp8_scales is not None
-        assert pool._fp8_scales_initialized is not None
-
-        block_size = pool.block_size
-        fp8_max = 448.0  # max representable value for float8_e4m3fn
-
-        for kv_idx, packed in ((0, packed_k), (1, packed_v)):
-            if not bool(pool._fp8_scales_initialized[layer_idx, kv_idx]):
-                abs_max = float(packed.abs().max().to(torch.float32).item())
-                scalar = max(abs_max, 1e-6) / fp8_max
-                pool._fp8_scales[layer_idx, kv_idx].fill_(scalar)
-                pool._fp8_scales_initialized[layer_idx, kv_idx] = True
-
-            scale = float(pool._fp8_scales[layer_idx, kv_idx, 0].item())
-            quantized = (
-                (packed.to(torch.float32) / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
-            )
-
-            # Same per-token write as the uncompressed path; the only
-            # difference is the dtype of the storage tensor.
-            for batch_idx in range(self.batch_size):
-                packed_start = int(cu_seqlens_q_new[batch_idx])
-                packed_end = int(cu_seqlens_q_new[batch_idx + 1])
-                new_tokens = packed_end - packed_start
-                if new_tokens == 0:
-                    continue
-                start_token = self._num_tokens[batch_idx] - new_tokens
-                for token_offset in range(new_tokens):
-                    position = start_token + token_offset
-                    block_id = self._block_ids[batch_idx][position // block_size]
-                    slot_in_block = position % block_size
-                    pool._fp8_storage[layer_idx, kv_idx, block_id, slot_in_block] = quantized[
-                        packed_start + token_offset
-                    ]
+        """Vectorized FP8 e4m3fn write path with cached host scales and step write indices."""
+        if packed_k.shape[0] == 0:
+            return
+        cu_seqlens = self.cu_seqlens_q_list(cu_seqlens_q_new)
+        block_ids, slots = self._step_write_index(cu_seqlens, packed_k.device)
+        self._write_fp8_rows(layer_idx, packed_k, packed_v, block_ids, slots)
 
     def _write_packed_kv_nvfp4(
         self,
@@ -1283,10 +1275,11 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
 
         # Group writes by (batch_idx, block_id) so each affected page
         # is touched exactly once.
+        cu_q = self.cu_seqlens_q_list(cu_seqlens_q_new)
         writes: dict[tuple[int, int], list[tuple[int, int]]] = {}
         for batch_idx in range(self.batch_size):
-            packed_start = int(cu_seqlens_q_new[batch_idx])
-            packed_end = int(cu_seqlens_q_new[batch_idx + 1])
+            packed_start = cu_q[batch_idx]
+            packed_end = cu_q[batch_idx + 1]
             new_tokens = packed_end - packed_start
             if new_tokens == 0:
                 continue
@@ -1340,14 +1333,19 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         # the same value on subsequent calls keeps decode-step
         # quantization consistent with the prefill.
         fp8_max_x_fp4_max = 448.0 * 6.0
-        if not bool(pool._nvfp4_initialized[layer_idx, 0]):
+        layer_sf = pool._nvfp4_global_sf_host[layer_idx]
+        if layer_sf[0] is None:
             amax_k = max(float(k_pages.float().abs().max().item()), 1e-6)
-            pool._nvfp4_global_sf[layer_idx, 0] = fp8_max_x_fp4_max / amax_k
+            sf_k = fp8_max_x_fp4_max / amax_k
+            pool._nvfp4_global_sf[layer_idx, 0] = sf_k
             pool._nvfp4_initialized[layer_idx, 0] = True
-        if not bool(pool._nvfp4_initialized[layer_idx, 1]):
+            layer_sf[0] = sf_k
+        if layer_sf[1] is None:
             amax_v = max(float(v_pages.float().abs().max().item()), 1e-6)
-            pool._nvfp4_global_sf[layer_idx, 1] = fp8_max_x_fp4_max / amax_v
+            sf_v = fp8_max_x_fp4_max / amax_v
+            pool._nvfp4_global_sf[layer_idx, 1] = sf_v
             pool._nvfp4_initialized[layer_idx, 1] = True
+            layer_sf[1] = sf_v
 
         k_global_sf_arg = pool._nvfp4_global_sf[layer_idx, 0:1]
         v_global_sf_arg = pool._nvfp4_global_sf[layer_idx, 1:2]

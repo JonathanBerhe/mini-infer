@@ -287,12 +287,18 @@ def flashinfer_attention_forward(
         k_cache = cache._pool._fp8_storage[layer_idx, 0]
         v_cache = cache._pool._fp8_storage[layer_idx, 1]
         kv_data_type: torch.dtype = torch.float8_e4m3fn
-        # FlashInfer's `run()` takes k_scale and v_scale as Python floats
-        # (per-tensor scale). Collapse our per-head scales to the head-wise
-        # max so no head saturates on dequant; precision for low-magnitude
-        # heads is slightly worse than a true per-head path would give.
-        k_scale: float | None = float(cache._pool._fp8_scales[layer_idx, 0].max().item())
-        v_scale: float | None = float(cache._pool._fp8_scales[layer_idx, 1].max().item())
+        # Read cached host scales to avoid per-layer GPU syncs.
+        host_scales = cache._pool._fp8_scales_host[layer_idx]
+        k_scale: float | None = (
+            host_scales[0]
+            if host_scales[0] is not None
+            else float(cache._pool._fp8_scales[layer_idx, 0].max().item())
+        )
+        v_scale: float | None = (
+            host_scales[1]
+            if host_scales[1] is not None
+            else float(cache._pool._fp8_scales[layer_idx, 1].max().item())
+        )
     elif cache._pool.kv_quant == "nvfp4":
         assert cache._pool._nvfp4_storage is not None
         assert cache._pool._nvfp4_block_scales is not None
@@ -306,18 +312,14 @@ def flashinfer_attention_forward(
         )
         # FlashInfer's plan() reads the packed-FP4 storage as uint8.
         kv_data_type = torch.uint8
-        # k_scale / v_scale carry the per-(layer, side) global scale as
-        # Python floats. Convention from `nvfp4_quantize_paged_kv_cache`:
-        # k_scale = 1 / k_global_sf so the kernel multiplies on dequant.
-        if not bool(cache._pool._nvfp4_initialized[layer_idx, 0]) or not bool(
-            cache._pool._nvfp4_initialized[layer_idx, 1]
-        ):
+        host_sf = cache._pool._nvfp4_global_sf_host[layer_idx]
+        if host_sf[0] is None or host_sf[1] is None:
             raise RuntimeError(
                 f"NVFP4 attention before any K/V written for layer {layer_idx}; "
                 "the writer initializes per-(layer, side) global scales on first append."
             )
-        k_scale = 1.0 / float(cache._pool._nvfp4_global_sf[layer_idx, 0].item())
-        v_scale = 1.0 / float(cache._pool._nvfp4_global_sf[layer_idx, 1].item())
+        k_scale = 1.0 / host_sf[0]
+        v_scale = 1.0 / host_sf[1]
     else:
         k_cache, v_cache = cache._pool.storage_for_layer(layer_idx)
         kv_data_type = q.dtype

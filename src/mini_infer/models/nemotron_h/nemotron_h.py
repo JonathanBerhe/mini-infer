@@ -60,6 +60,10 @@ from mini_infer.models.nemotron_h.mamba2 import (
     ssd_chunked,
     ssd_recurrent,
 )
+from mini_infer.models.nemotron_h.mamba2_decode_kernel import (
+    mamba2_decode_step,
+    supports_mamba2_decode_kernel,
+)
 from mini_infer.models.nemotron_h.state_cache import (
     NemotronAttentionLayerState,
     NemotronAttentionStateSpec,
@@ -319,6 +323,39 @@ class _NemotronMamba2Mixer(nn.Module):
             self.in_proj(hidden), [inner, cfg.mamba_conv_channels, heads], dim=-1
         )
         decode = layer_state is not None and seq_len == 1
+        if (
+            decode
+            and layer_state is not None
+            and supports_mamba2_decode_kernel(hidden.device)
+            and layer_state.ssm.dtype == torch.float32
+            and layer_state.ssm.is_contiguous()
+            and layer_state.conv.is_contiguous()
+            and (head_dim & (head_dim - 1)) == 0
+            and (cfg.ssm_state_size & (cfg.ssm_state_size - 1)) == 0
+            and (cfg.conv_kernel & (cfg.conv_kernel - 1)) == 0
+            and (inner % cfg.n_groups) == 0
+        ):
+            normed = mamba2_decode_step(
+                gate[:, 0],
+                xbc[:, 0],
+                dt_raw[:, 0],
+                layer_state.conv,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                self.dt_bias,
+                self.A_log,
+                self.D,
+                layer_state.ssm,
+                self.norm.weight,
+                heads=heads,
+                head_dim=head_dim,
+                n_groups=cfg.n_groups,
+                state_size=cfg.ssm_state_size,
+                norm_eps=cfg.norm_eps,
+                time_step_limit=cfg.time_step_limit,
+            )
+            fused_out: torch.Tensor = self.out_proj(normed.unsqueeze(1))
+            return fused_out
         if layer_state is not None and decode:
             conved, new_conv = mamba_conv_step(
                 xbc[:, 0], self.conv1d.weight, self.conv1d.bias, layer_state.conv
