@@ -261,6 +261,14 @@ class DeepseekV2ForCausalLM(BaseCausalLM):
         # attention kernel).
         return "torch"
 
+    def required_attention_backend_for(self, device: torch.device | str) -> str | None:
+        from mini_infer.device import is_tpu_device
+
+        # TPU runs absorbed paged MLA decode through Pallas over heads-first streams.
+        if is_tpu_device(device):
+            return None
+        return self.required_attention_backend()
+
     def expected_missing_state_keys(self) -> set[str]:
         if self.cfg.tie_word_embeddings:
             return {"lm_head.weight"}

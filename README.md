@@ -47,11 +47,12 @@ Not measured, because they need more GPUs than this setup or a streaming multi-G
 
 ### Google Cloud TPU
 
-The runs below used native TorchTPU (`torch_tpu`), Pallas paged attention (`tpu_pallas`), static shape buckets (`torch.compile(backend="tpu")`), and async `DeviceTokens` on Spot Google Cloud TPUs with bf16 weights. Full tables, page-size sweeps, and XProf traces are in [docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md](docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md).
+The runs below used native TorchTPU (`torch_tpu`), Pallas paged attention (`tpu_pallas`), and static shape buckets (`torch.compile(backend="tpu")`) on Spot Google Cloud TPUs in bf16. The backend supports sliding-window attention, absorbed MLA, static-shape MoE dispatch, hybrid state-cache decode, and async `DeviceTokens`. Full tables, page-size sweeps, and XProf traces are in [docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md](docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md) and [docs/benchmarks/2026-12-02-torchtpu-model-coverage.md](docs/benchmarks/2026-12-02-torchtpu-model-coverage.md).
 
 | Model | Hardware | Context | Batch 1 (tok/s) | Batch 16 (tok/s) | Batch 32 (tok/s) |
 |---|---|---|---|---|---|
 | Qwen2.5-0.5B | 1x TPU v5e (`v5litepod-1`, `bs=16`) | Short | 393.7 | 5,169.2 | 7,338.7 |
+| Gemma 3 1B (SWA + full) | 1x TPU v5e (`v5litepod-1`, `bs=16`) | Short | 223.3 | 3,549.4 | 6,966.4 |
 | Qwen2.5-0.5B | 1x TPU v6e (`v6e-1`, `bs=128`) | 1,024 / 2,048 | 168.1 / 166.7 | 1,554.2 / 1,137.2 | 2,351.2 / 1,427.7 |
 | Qwen2.5-7B | 4x TPU v5e (`v5litepod-4`, `TP=4`, `bs=16`) | Short | 180.2 | 2,602.6 | 4,620.0 |
 | Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | Short | 145.5 | 3,003.5 | 5,928.2 |

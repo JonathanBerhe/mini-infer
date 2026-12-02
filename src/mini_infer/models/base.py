@@ -127,6 +127,16 @@ class BaseCausalLM(nn.Module):
         """
         return None
 
+    def required_attention_backend_for(self, device: torch.device | str) -> str | None:
+        """Device-aware variant of `required_attention_backend`.
+
+        Defaults to `required_attention_backend()`. Models whose backend limit
+        applies only to CUDA kernels (such as Gemma 4 with `head_dim=512`,
+        which Pallas handles natively on TPU) override this method.
+        """
+        del device
+        return self.required_attention_backend()
+
     @staticmethod
     def load_weights(model: BaseCausalLM, hf_state_dict: dict[str, torch.Tensor]) -> None:
         raise NotImplementedError

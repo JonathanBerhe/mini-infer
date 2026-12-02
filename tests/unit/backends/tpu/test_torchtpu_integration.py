@@ -269,7 +269,7 @@ def test_heads_first_stream_api_matches_nhd() -> None:
         assert torch.equal(out_n, out_h)
 
 
-def _make_interpret_pallas_ops() -> PallasPagedOps:
+def _make_interpret_pallas_ops(*, window: int | None = None) -> PallasPagedOps:
     """Wrap the real Pallas kernels in interpret mode for CPU parity tests."""
     import jax.numpy as jnp
     import numpy as np
@@ -289,13 +289,25 @@ def _make_interpret_pallas_ops() -> PallasPagedOps:
     return PallasPagedOps(
         decode=lambda q, k, v, bt, ln: _to_torch(
             pallas_paged_attention(
-                _to_jax(q), _to_jax(k), _to_jax(v), _to_jax(bt), _to_jax(ln), interpret=True
+                _to_jax(q),
+                _to_jax(k),
+                _to_jax(v),
+                _to_jax(bt),
+                _to_jax(ln),
+                window=window,
+                interpret=True,
             ),
             q,
         ),
         prefill=lambda q, k, v, bt, ln: _to_torch(
             pallas_paged_prefill_attention(
-                _to_jax(q), _to_jax(k), _to_jax(v), _to_jax(bt), _to_jax(ln), interpret=True
+                _to_jax(q),
+                _to_jax(k),
+                _to_jax(v),
+                _to_jax(bt),
+                _to_jax(ln),
+                window=window,
+                interpret=True,
             ),
             q,
         ),
@@ -307,6 +319,7 @@ def _make_interpret_pallas_ops() -> PallasPagedOps:
                 _to_jax(bt),
                 _to_jax(ln),
                 _to_jax(ql),
+                window=window,
                 interpret=True,
             ),
             q,
@@ -523,7 +536,9 @@ def test_tpu_compiled_decode_matches_eager_on_tiny_qwen2(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         "mini_infer.cache.packed_attention.supports_torchtpu_pallas_ops", lambda _d=None: True
     )
-    monkeypatch.setattr(torchtpu_ops, "_REGISTERED_OPS", _make_interpret_pallas_ops())
+    monkeypatch.setattr(
+        torchtpu_ops, "_REGISTERED_OPS_BY_WINDOW", {None: _make_interpret_pallas_ops()}
+    )
 
     tpu_decode = TpuCompiledDecode(
         model,
@@ -627,7 +642,9 @@ def test_tpu_compiled_decode_device_tokens_matches_sync(monkeypatch: pytest.Monk
     monkeypatch.setattr(
         "mini_infer.cache.packed_attention.supports_torchtpu_pallas_ops", lambda _d=None: True
     )
-    monkeypatch.setattr(torchtpu_ops, "_REGISTERED_OPS", _make_interpret_pallas_ops())
+    monkeypatch.setattr(
+        torchtpu_ops, "_REGISTERED_OPS_BY_WINDOW", {None: _make_interpret_pallas_ops()}
+    )
 
     for active, buckets in [(2, (2,)), (1, (2,))]:
         pool_sync = BlockPool(
@@ -773,3 +790,159 @@ def test_device_tokens_gather_uses_non_blocking_on_tpu(monkeypatch: pytest.Monke
     gathered = tokens.gather()
     assert gathered.tolist() == [10, 30, 40]
     assert seen_non_blocking == [True]
+
+
+def test_tpu_compiled_decode_supports_sliding_window_and_heterogeneous_gemma4(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`TpuCompiledDecode` runs heterogeneous sliding + full layers (Gemma 4 shape)."""
+    pytest.importorskip("jax")
+    from mini_infer.backends.tpu import torchtpu_ops
+    from mini_infer.models.gemma.gemma4 import Gemma4Config, Gemma4ForCausalLM
+
+    torch.manual_seed(77)
+    cfg = Gemma4Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_global_key_value_heads=1,
+        global_head_dim=16,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=6,
+        rms_norm_eps=1e-6,
+        rope_theta_local=10000.0,
+        rope_theta_global=1000000.0,
+        rope_partial_rotary_factor_global=0.5,
+        final_logit_softcapping=None,
+        tie_word_embeddings=True,
+    )
+    model = Gemma4ForCausalLM(cfg).eval()
+    assert model.required_attention_backend_for("tpu") is None
+
+    pool_eager = BlockPool(
+        num_blocks=32,
+        block_size=4,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype=torch.float32,
+        device="cpu",
+        attention_backend="torch",
+        kv_layout="heads_first",
+        layer_attention=model.per_layer_attention(),
+        layer_kv_shape=model.per_layer_kv_shape(),
+    )
+    pool_static = BlockPool(
+        num_blocks=32,
+        block_size=4,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype=torch.float32,
+        device="cpu",
+        attention_backend="tpu_pallas",
+        kv_layout="heads_first",
+        layer_attention=model.per_layer_attention(),
+        layer_kv_shape=model.per_layer_kv_shape(),
+    )
+    monkeypatch.setattr("mini_infer.cache.packed_attention.is_tpu_device", lambda _d: True)
+    monkeypatch.setattr(
+        "mini_infer.cache.packed_attention.supports_torchtpu_pallas_ops", lambda _d=None: True
+    )
+    monkeypatch.setattr(
+        torchtpu_ops,
+        "_get_registered_ops",
+        lambda window=None: _make_interpret_pallas_ops(window=window),
+    )
+    assert tpu_compiled_decode_blocker(pool_static, "tpu") is None
+
+    tpu_decode = TpuCompiledDecode(
+        model,
+        pool_static,
+        device="cpu",
+        batch_buckets=(2,),
+        page_buckets=(4,),
+        compile_backend=None,
+        validate_device=False,
+    )
+
+    cache_eager = PagedKVCache(pool_eager)
+    cache_static = PagedKVCache(pool_static)
+    cache_eager.add_request_slot()
+    cache_static.add_request_slot()
+
+    prompt = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long)
+    pos = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.long)
+    cu = torch.tensor([0, 5], dtype=torch.int32)
+    with torch.inference_mode():
+        model(input_ids=prompt, position_ids=pos, past_key_values=cache_eager, cu_seqlens_q=cu)
+        model(input_ids=prompt, position_ids=pos, past_key_values=cache_static, cu_seqlens_q=cu)
+
+    # Decode 6 steps so the sliding-window layer (window=6) expires early tokens.
+    for step_idx in range(6):
+        tok = (step_idx + 7) % cfg.vocab_size
+        pos_val = 5 + step_idx
+        got = tpu_decode.replay(cache_static, [tok], [pos_val])
+        with torch.inference_mode():
+            ref = model(
+                input_ids=torch.tensor([[tok]], dtype=torch.long),
+                position_ids=torch.tensor([[pos_val]], dtype=torch.long),
+                past_key_values=cache_eager,
+                cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+            )
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_tpu_static_moe_matches_loop_experts_across_both_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Static TPU MoE dispatch matches `_loop_experts` for both gather and einsum branches."""
+    from mini_infer.models.blocks.moe import grouped_experts
+    from mini_infer.models.blocks.moe.mixtral_moe import MoEFFN, prepare_tpu_moe_packs
+
+    torch.manual_seed(91)
+    moe = MoEFFN(hidden_size=16, intermediate_size=32, num_experts=8, top_k=2).eval()
+
+    # T=2 -> T*K=4 <= 8 (gather branch); T=6 -> T*K=12 > 8 (dense einsum branch).
+    for num_tokens in (2, 6):
+        x = torch.randn(1, num_tokens, 16)
+        with torch.inference_mode():
+            ref = moe(x)
+
+        monkeypatch.setattr(grouped_experts, "is_tpu_device", lambda _d: True)
+        prepare_tpu_moe_packs(moe)
+        with torch.inference_mode():
+            got = moe(x)
+        monkeypatch.undo()
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+    # Also test partial local expert slice (expert parallelism: rank owns experts [2, 6)).
+    gate_up = torch.randn(4, 64, 16)
+    down = torch.randn(4, 16, 32)
+
+    def _act(gu: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.silu(gu[:, :32]) * gu[:, 32:]
+
+    for num_tokens in (1, 5):
+        x = torch.randn(num_tokens, 16)
+        topk_idx = torch.randint(0, 8, (num_tokens, 2))
+        topk_w = torch.softmax(torch.randn(num_tokens, 2), dim=-1)
+        got_ep = grouped_experts._tpu_static_expert_mlp(
+            x, topk_idx, topk_w, gate_up, down, _act, num_experts=8, expert_start=2
+        )
+        # Reference loop over local slice [2, 6).
+        ref_ep = torch.zeros_like(x)
+        for t in range(num_tokens):
+            for k in range(2):
+                e = int(topk_idx[t, k].item())
+                if 2 <= e < 6:
+                    le = e - 2
+                    gu = x[t : t + 1] @ gate_up[le].T
+                    h = _act(gu)
+                    ref_ep[t] += (h @ down[le].T)[0] * topk_w[t, k]
+        torch.testing.assert_close(got_ep, ref_ep, rtol=1e-4, atol=1e-4)

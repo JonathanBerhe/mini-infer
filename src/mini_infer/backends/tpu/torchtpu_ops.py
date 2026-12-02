@@ -17,6 +17,10 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from mini_infer.backends.tpu.pallas_mla_attention import (
+    pallas_paged_mla_attention,
+    supports_pallas_mla_attention,
+)
 from mini_infer.backends.tpu.pallas_paged_attention import (
     pallas_paged_attention,
     pallas_paged_mixed_attention,
@@ -38,7 +42,8 @@ class PallasPagedOps:
     mixed: Callable[..., torch.Tensor]
 
 
-_REGISTERED_OPS: PallasPagedOps | None = None
+_REGISTERED_OPS_BY_WINDOW: dict[int | None, PallasPagedOps] = {}
+_REGISTERED_MLA_OPS: dict[float, Callable[..., torch.Tensor]] = {}
 
 
 def _get_jax_op_decorator() -> Any | None:
@@ -65,11 +70,13 @@ def supports_torchtpu_pallas_ops(device: torch.device | str | None = None) -> bo
     return _get_jax_op_decorator() is not None
 
 
-def _get_registered_ops() -> PallasPagedOps:
-    """Register the three Pallas paged kernels as TorchTPU custom operators once."""
-    global _REGISTERED_OPS
-    if _REGISTERED_OPS is not None:
-        return _REGISTERED_OPS
+def _get_registered_ops(window: int | None = None) -> PallasPagedOps:
+    """Register the three Pallas paged kernels for `window` once."""
+    if window is not None and window <= 0:
+        raise ValueError(f"window must be positive when set; got {window}")
+    cached = _REGISTERED_OPS_BY_WINDOW.get(window)
+    if cached is not None:
+        return cached
 
     jax_op = _get_jax_op_decorator()
     if jax_op is None or not supports_pallas_paged_attention():
@@ -86,7 +93,9 @@ def _get_registered_ops() -> PallasPagedOps:
         block_tables: Any,
         lengths: Any,
     ) -> Any:
-        return pallas_paged_attention(q, k_pages, v_pages, block_tables, lengths, interpret=False)
+        return pallas_paged_attention(
+            q, k_pages, v_pages, block_tables, lengths, window=window, interpret=False
+        )
 
     def _prefill_fn(
         q: Any,
@@ -96,7 +105,7 @@ def _get_registered_ops() -> PallasPagedOps:
         lengths: Any,
     ) -> Any:
         return pallas_paged_prefill_attention(
-            q, k_pages, v_pages, block_tables, lengths, interpret=False
+            q, k_pages, v_pages, block_tables, lengths, window=window, interpret=False
         )
 
     def _mixed_fn(
@@ -108,7 +117,7 @@ def _get_registered_ops() -> PallasPagedOps:
         q_lens: Any,
     ) -> Any:
         return pallas_paged_mixed_attention(
-            q, k_pages, v_pages, block_tables, lengths, q_lens, interpret=False
+            q, k_pages, v_pages, block_tables, lengths, q_lens, window=window, interpret=False
         )
 
     # `torch.tpu.pallas.jax_op` validates runtime annotations against `jax.Array`.
@@ -139,17 +148,19 @@ def _get_registered_ops() -> PallasPagedOps:
         "return": jax.Array,
     }
 
-    _REGISTERED_OPS = PallasPagedOps(
-        decode=jax_op("mini_infer::pallas_paged_decode")(_decode_fn),
-        prefill=jax_op("mini_infer::pallas_paged_prefill")(_prefill_fn),
-        mixed=jax_op("mini_infer::pallas_paged_mixed")(_mixed_fn),
+    suffix = f"_w{window}" if window is not None else ""
+    ops = PallasPagedOps(
+        decode=jax_op(f"mini_infer::pallas_paged_decode{suffix}")(_decode_fn),
+        prefill=jax_op(f"mini_infer::pallas_paged_prefill{suffix}")(_prefill_fn),
+        mixed=jax_op(f"mini_infer::pallas_paged_mixed{suffix}")(_mixed_fn),
     )
-    return _REGISTERED_OPS
+    _REGISTERED_OPS_BY_WINDOW[window] = ops
+    return ops
 
 
-def ensure_torchtpu_pallas_ops_registered() -> PallasPagedOps:
+def ensure_torchtpu_pallas_ops_registered(window: int | None = None) -> PallasPagedOps:
     """Register the Pallas custom operators eagerly before `torch.compile` traces."""
-    return _get_registered_ops()
+    return _get_registered_ops(window=window)
 
 
 def tpu_pallas_packed_attention_forward(
@@ -159,6 +170,7 @@ def tpu_pallas_packed_attention_forward(
     cu_seqlens_q: torch.Tensor,
     softmax_scale: float,
     *,
+    window: int | None = None,
     ops: PallasPagedOps | None = None,
 ) -> torch.Tensor:
     """Run packed-varlen attention through the TorchTPU Pallas paged kernels.
@@ -174,6 +186,7 @@ def tpu_pallas_packed_attention_forward(
         layer_idx: Transformer layer index.
         cu_seqlens_q: `(batch_size + 1,)` cumulative query boundaries.
         softmax_scale: Attention score scale factor.
+        window: Optional sliding window size (`None` for full causal).
         ops: Optional override for the three Pallas operators, used by CPU
             interpret-mode tests.
 
@@ -192,7 +205,7 @@ def tpu_pallas_packed_attention_forward(
     if abs(softmax_scale - default_scale) > 1e-6:
         q_in = (q_in.float() * (softmax_scale / default_scale)).to(q_in.dtype)
 
-    resolved_ops = ops if ops is not None else _get_registered_ops()
+    resolved_ops = ops if ops is not None else _get_registered_ops(window=window)
 
     # Static-step fast path (ADR-060 Phase 3): read pre-padded `block_tables`
     # and `seq_lens` directly with zero Python loops or dynamic allocations, so
@@ -250,3 +263,147 @@ def tpu_pallas_packed_attention_forward(
             start = cu_q[req_idx]
             out[start : start + q_len] = out_padded[req_idx, :q_len].to(q.dtype)
     return out
+
+
+def _get_registered_mla_op(rms_norm_eps: float = 1e-6) -> Callable[..., torch.Tensor]:
+    """Register the Pallas absorbed-MLA decode operator for `rms_norm_eps` once."""
+    cached = _REGISTERED_MLA_OPS.get(rms_norm_eps)
+    if cached is not None:
+        return cached
+
+    jax_op = _get_jax_op_decorator()
+    if jax_op is None or not supports_pallas_mla_attention():
+        raise RuntimeError(
+            "TorchTPU Pallas MLA operator requires both `torch_tpu` and `jax` on a TPU host."
+        )
+
+    import jax
+
+    def _mla_decode_fn(
+        q_nope_abs: Any,
+        q_pe: Any,
+        kv_latent_pages: Any,
+        k_rope_pages: Any,
+        kv_norm_weight: Any,
+        block_tables: Any,
+        lengths: Any,
+    ) -> Any:
+        # Callers fold `softmax_scale` into `q_nope_abs` and `q_pe`, so `scale=1.0`.
+        return pallas_paged_mla_attention(
+            q_nope_abs,
+            q_pe,
+            kv_latent_pages,
+            k_rope_pages,
+            kv_norm_weight,
+            block_tables,
+            lengths,
+            scale=1.0,
+            rms_norm_eps=rms_norm_eps,
+            interpret=False,
+        )
+
+    _mla_decode_fn.__annotations__ = {
+        "q_nope_abs": jax.Array,
+        "q_pe": jax.Array,
+        "kv_latent_pages": jax.Array,
+        "k_rope_pages": jax.Array,
+        "kv_norm_weight": jax.Array,
+        "block_tables": jax.Array,
+        "lengths": jax.Array,
+        "return": jax.Array,
+    }
+
+    eps_tag = f"{rms_norm_eps:.0e}".replace("-", "m").replace("+", "p").replace(".", "_")
+    op: Callable[..., torch.Tensor] = jax_op(f"mini_infer::pallas_paged_mla_decode_{eps_tag}")(
+        _mla_decode_fn
+    )
+    _REGISTERED_MLA_OPS[rms_norm_eps] = op
+    return op
+
+
+def ensure_torchtpu_mla_op_registered(rms_norm_eps: float = 1e-6) -> Callable[..., torch.Tensor]:
+    """Register the Pallas MLA custom operator eagerly before `torch.compile` traces."""
+    return _get_registered_mla_op(rms_norm_eps=rms_norm_eps)
+
+
+def tpu_pallas_mla_decode_forward(
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    kv_b_weight: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    cache: PagedKVCache,
+    layer_idx: int,
+    *,
+    num_heads_local: int,
+    qk_nope_head_dim: int,
+    v_head_dim: int,
+    softmax_scale: float,
+    rms_norm_eps: float,
+    mla_op: Callable[..., torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Run absorbed paged MLA decode directly on `"heads_first"` streams on TPU.
+
+    Args:
+        q_nope: `(total_q, num_heads_local, qk_nope_head_dim)`.
+        q_pe: `(total_q, num_heads_local, qk_rope_head_dim)`.
+        kv_b_weight: `(num_heads_local * (qk_nope_head_dim + v_head_dim), kv_lora_rank)`.
+        kv_norm_weight: `(kv_lora_rank,)` weight of `kv_a_layernorm`.
+        cache: `PagedKVCache` with `"kv_latent"` and `"k_rope"` streams in `"heads_first"`.
+        layer_idx: Transformer layer index.
+        num_heads_local: Local attention head count on this rank.
+        qk_nope_head_dim: Non-rotary Q/K head dim.
+        v_head_dim: Value head dim.
+        softmax_scale: Attention score scale factor.
+        rms_norm_eps: Epsilon of `kv_a_layernorm`.
+        mla_op: Optional override for CPU interpret-mode unit tests.
+
+    Returns:
+        `(total_q, num_heads_local, v_head_dim)` attention output.
+    """
+    if cache._pool.kv_layout != "heads_first":
+        raise ValueError(
+            "tpu_pallas MLA requires BlockPool kv_layout='heads_first'; "
+            f"got {cache._pool.kv_layout!r}"
+        )
+
+    kv_latent_pages = cache._pool.storage_for_stream(layer_idx, "kv_latent")
+    k_rope_pages = cache._pool.storage_for_stream(layer_idx, "k_rope")
+    pool_dtype = kv_latent_pages.dtype
+
+    kv_lora_rank = kv_b_weight.shape[1]
+    kv_b_view = kv_b_weight.view(num_heads_local, qk_nope_head_dim + v_head_dim, kv_lora_rank)
+    w_uk = kv_b_view[:, :qk_nope_head_dim, :]  # (H, qk_nope, L)
+    w_uv = kv_b_view[:, qk_nope_head_dim:, :]  # (H, v_dim, L)
+
+    # Fold W_UK and softmax_scale into the queries.
+    q_nope_abs = torch.einsum("qhd,hdl->qhl", q_nope.to(w_uk.dtype), w_uk)
+    q_nope_abs = (q_nope_abs.float() * softmax_scale).to(pool_dtype)
+    q_pe_scaled = (q_pe.float() * softmax_scale).to(pool_dtype)
+    norm_w = kv_norm_weight.reshape(1, kv_lora_rank).to(pool_dtype)
+
+    resolved_op = mla_op if mla_op is not None else _get_registered_mla_op(rms_norm_eps)
+
+    static_step = cache.static_step
+    if (
+        static_step is not None
+        and static_step.block_tables is not None
+        and static_step.seq_lens is not None
+        and static_step.rows == static_step.slots
+    ):
+        block_tables = static_step.block_tables
+        lengths = static_step.seq_lens
+    else:
+        block_tables = cache.block_table_padded(q_nope.device, dtype=torch.int32)
+        lengths = cache.seq_lens_tensor(q_nope.device, dtype=torch.int32)
+
+    out_latent = resolved_op(
+        q_nope_abs,
+        q_pe_scaled,
+        kv_latent_pages,
+        k_rope_pages,
+        norm_w,
+        block_tables,
+        lengths,
+    )
+    out = torch.einsum("qhl,hvl->qhv", out_latent.to(w_uv.dtype), w_uv)
+    return out.to(q_nope.dtype)

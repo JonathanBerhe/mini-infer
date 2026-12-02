@@ -839,15 +839,35 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         shape (`compressed_kv` 1xkv_lora_rank, `k_rope` 1xqk_rope_head_dim)
         rather than the standard K/V pair.
         """
-        if cu_seqlens_q_new.shape[0] != self.batch_size + 1:
-            raise ValueError(
-                f"cu_seqlens_q_new has {cu_seqlens_q_new.shape[0]} entries; "
-                f"expected batch_size+1 = {self.batch_size + 1}"
-            )
         if self._pool.kv_quant is not None:
             raise RuntimeError(
                 f"`append_stream_packed` is uncompressed-only; got "
                 f"kv_quant={self._pool.kv_quant!r}."
+            )
+        step = self._static_step
+        if step is not None:
+            stream_pool = self._pool.storage_for_stream(layer_idx, stream_name)
+            vals = stream_packed.to(stream_pool.dtype)
+            if self._pool.kv_layout == "heads_first":
+                num_kv_heads = stream_pool.shape[0]
+                if num_kv_heads == 1:
+                    stream_pool[0, step.write_block_ids, step.write_slots] = vals[:, 0]
+                else:
+                    head_ids = torch.arange(
+                        num_kv_heads,
+                        device=stream_pool.device,
+                        dtype=step.write_block_ids.dtype,
+                    )[:, None]
+                    stream_pool[
+                        head_ids, step.write_block_ids[None, :], step.write_slots[None, :]
+                    ] = vals.transpose(0, 1)
+            else:
+                stream_pool[step.write_block_ids, step.write_slots] = vals
+            return
+        if cu_seqlens_q_new.shape[0] != self.batch_size + 1:
+            raise ValueError(
+                f"cu_seqlens_q_new has {cu_seqlens_q_new.shape[0]} entries; "
+                f"expected batch_size+1 = {self.batch_size + 1}"
             )
         # Advance counters + allocate blocks once per step. Callers append
         # streams in the order returned by `pool.stream_names(0)`; the

@@ -249,3 +249,68 @@ def test_rejects_indivisible_head_grouping():
     lengths = jnp.ones((2,), dtype=jnp.int32)
     with pytest.raises(ValueError, match="multiple of num_kv_heads"):
         pallas_paged_attention(q, k_pages, v_pages, block_tables, lengths, interpret=True)
+
+
+def test_sliding_window_decode_matches_reference_and_ignores_expired_pages():
+    # Length 55 with window 12 attends only to keys [43, 54], so perturbing
+    # page 0 (keys 0..7) must leave the output unchanged.
+    q, k_pages, v_pages, block_tables, _ = _make_case(
+        num_seqs=3,
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=16,
+        page_size=8,
+        max_pages=8,
+        seed=31,
+        shuffle_pages=True,
+    )
+    lengths = np.array([55, 6, 20], dtype=np.int32)
+    window = 12
+    scale = 1.0 / (q.shape[-1] ** 0.5)
+
+    got = np.asarray(
+        pallas_paged_attention(
+            jnp.asarray(q),
+            jnp.asarray(k_pages),
+            jnp.asarray(v_pages),
+            jnp.asarray(block_tables),
+            jnp.asarray(lengths),
+            window=window,
+            interpret=True,
+        )
+    )
+
+    # NumPy sliding-window reference.
+    num_seqs, num_heads, _ = q.shape
+    q_per_kv = num_heads // k_pages.shape[0]
+    ref = np.zeros_like(q)
+    for s in range(num_seqs):
+        length = int(lengths[s])
+        min_k = max(0, length - window)
+        k_full = np.concatenate([k_pages[:, block_tables[s, pi]] for pi in range(8)], axis=1)
+        v_full = np.concatenate([v_pages[:, block_tables[s, pi]] for pi in range(8)], axis=1)
+        for h in range(num_heads):
+            kv = h // q_per_kv
+            scores = (k_full[kv, min_k:length] @ q[s, h]) * scale
+            scores -= scores.max()
+            w = np.exp(scores)
+            w /= w.sum()
+            ref[s, h] = w @ v_full[kv, min_k:length]
+
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+    # Perturbing expired page 0 for seq 0 must not affect seq 0's output.
+    v_perturbed = v_pages.copy()
+    v_perturbed[:, int(block_tables[0, 0])] += 1000.0
+    got2 = np.asarray(
+        pallas_paged_attention(
+            jnp.asarray(q),
+            jnp.asarray(k_pages),
+            jnp.asarray(v_perturbed),
+            jnp.asarray(block_tables),
+            jnp.asarray(lengths),
+            window=window,
+            interpret=True,
+        )
+    )
+    np.testing.assert_allclose(got2[0], got[0], rtol=1e-5, atol=1e-5)

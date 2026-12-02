@@ -193,18 +193,18 @@ def packed_attention_forward(
                 q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
             )
 
-    # TorchTPU Pallas paged-attention backend (ADR-060). Runs full-causal
-    # layers directly on the heads-first KV pool without materializing K/V.
-    # Sliding-window layers fall through to `packed_attention_torch`.
+    # TorchTPU Pallas paged-attention backend (ADR-060). Runs both full causal
+    # and sliding-window layers directly on the heads-first KV pool.
     if (
         cache._pool.attention_backend in ("tpu_pallas", "flash_attn")
         and is_tpu_device(q.device)
         and cache._pool.kv_quant is None
         and cache._pool.kv_layout == "heads_first"
-        and window is None
         and supports_torchtpu_pallas_ops(q.device)
     ):
-        return tpu_pallas_packed_attention_forward(q, cache, layer_idx, cu_seqlens_q, softmax_scale)
+        return tpu_pallas_packed_attention_forward(
+            q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
+        )
 
     if supports_packed_kernel(q.device):
         from mini_infer.cache.turbo_kernel import (
