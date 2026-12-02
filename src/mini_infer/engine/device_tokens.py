@@ -13,7 +13,7 @@ from collections.abc import Sequence
 
 import torch
 
-from mini_infer.device import is_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,5 +56,6 @@ class DeviceTokens:
             return self.source[:count]
         device = self.source.device
         on_cuda = is_cuda_device(device)
+        non_blocking = on_cuda or is_tpu_device(device)
         index = torch.tensor(list(self.rows), dtype=torch.long, pin_memory=on_cuda)
-        return self.source.index_select(0, index.to(device, non_blocking=on_cuda))
+        return self.source.index_select(0, index.to(device, non_blocking=non_blocking))

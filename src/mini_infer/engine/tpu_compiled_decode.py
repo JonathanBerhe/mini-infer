@@ -38,7 +38,7 @@ from mini_infer.distributed.linear import RowParallelLinear
 from mini_infer.engine.device_tokens import DeviceTokens
 
 DEFAULT_TPU_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
-DEFAULT_TPU_PAGE_BUCKETS: tuple[int, ...] = (16, 64, 256)
+DEFAULT_TPU_PAGE_BUCKETS: tuple[int, ...] = (4, 16, 64, 256)
 
 
 def _model_is_spmd_safe(model: Any) -> bool:

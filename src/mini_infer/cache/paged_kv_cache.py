@@ -1071,8 +1071,23 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         # which is the row order of the index.
         rows = slice(cu_seqlens[0], cu_seqlens[-1])
         if self._pool.kv_layout == "heads_first":
-            k_pool[:, block_ids, slots] = packed_k[rows].to(k_pool.dtype).transpose(0, 1)
-            v_pool[:, block_ids, slots] = packed_v[rows].to(v_pool.dtype).transpose(0, 1)
+            # Index every leading axis (head, block, slot) so XLA scatter
+            # keeps `head_dim` as the sole update window dim and preserves the
+            # `{3,2,1,0}` layout Pallas expects without a full-pool transpose.
+            k_vals = packed_k[rows].to(k_pool.dtype)
+            v_vals = packed_v[rows].to(v_pool.dtype)
+            num_kv_heads = k_pool.shape[0]
+            if num_kv_heads == 1:
+                k_pool[0, block_ids, slots] = k_vals[:, 0]
+                v_pool[0, block_ids, slots] = v_vals[:, 0]
+            else:
+                head_ids = torch.arange(num_kv_heads, device=k_pool.device, dtype=block_ids.dtype)[
+                    :, None
+                ]
+                b_ids = block_ids[None, :]
+                s_ids = slots[None, :]
+                k_pool[head_ids, b_ids, s_ids] = k_vals.transpose(0, 1)
+                v_pool[head_ids, b_ids, s_ids] = v_vals.transpose(0, 1)
         else:
             k_pool[block_ids, slots] = packed_k[rows].to(k_pool.dtype)
             v_pool[block_ids, slots] = packed_v[rows].to(v_pool.dtype)
@@ -1337,12 +1352,22 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         assert step is not None
         k_pool, v_pool = self._pool.storage_for_layer(layer_idx)
         if self._pool.kv_layout == "heads_first":
-            k_pool[:, step.write_block_ids, step.write_slots] = packed_k.to(k_pool.dtype).transpose(
-                0, 1
-            )
-            v_pool[:, step.write_block_ids, step.write_slots] = packed_v.to(v_pool.dtype).transpose(
-                0, 1
-            )
+            # Index all three leading axes so XLA scatter avoids relayouting the
+            # entire KV pool between `{3,0,2,1}` and Pallas's `{3,2,1,0}` layout.
+            k_vals = packed_k.to(k_pool.dtype)
+            v_vals = packed_v.to(v_pool.dtype)
+            num_kv_heads = k_pool.shape[0]
+            if num_kv_heads == 1:
+                k_pool[0, step.write_block_ids, step.write_slots] = k_vals[:, 0]
+                v_pool[0, step.write_block_ids, step.write_slots] = v_vals[:, 0]
+            else:
+                head_ids = torch.arange(
+                    num_kv_heads, device=k_pool.device, dtype=step.write_block_ids.dtype
+                )[:, None]
+                b_ids = step.write_block_ids[None, :]
+                s_ids = step.write_slots[None, :]
+                k_pool[head_ids, b_ids, s_ids] = k_vals.transpose(0, 1)
+                v_pool[head_ids, b_ids, s_ids] = v_vals.transpose(0, 1)
         else:
             k_pool[step.write_block_ids, step.write_slots] = packed_k.to(k_pool.dtype)
             v_pool[step.write_block_ids, step.write_slots] = packed_v.to(v_pool.dtype)

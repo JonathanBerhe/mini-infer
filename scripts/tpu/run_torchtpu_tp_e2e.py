@@ -18,6 +18,7 @@ topology environment via `python -m torch.tpu.distributed`. Every rank runs
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -183,14 +184,120 @@ def _benchmark_batched_decode(
     }
 
 
+def _page_buckets_for(
+    block_size: int, context_lens: list[int], extra_tokens: int
+) -> tuple[int, ...]:
+    buckets = [4, 16, 64]
+    max_ctx = max(context_lens, default=0)
+    if max_ctx > 0:
+        needed = math.ceil((max_ctx + extra_tokens) / block_size)
+        bucket = 4
+        while bucket < needed:
+            bucket *= 2
+        if bucket not in buckets:
+            buckets.append(bucket)
+    return tuple(sorted(set(buckets)))
+
+
+def _make_context_prompt(base_ids: list[int], target_len: int) -> list[int]:
+    reps = (target_len + len(base_ids) - 1) // len(base_ids)
+    return (base_ids * reps)[:target_len]
+
+
+def _benchmark_long_context(
+    runner: ModelRunner,
+    base_prompt_ids: list[int],
+    *,
+    ctx_len: int,
+    batch_sizes: list[int],
+    warmup_steps: int,
+    measure_steps: int,
+    rank: int,
+    world_size: int,
+) -> None:
+    from mini_infer.cache.paged_kv_cache import PagedKVCache
+
+    prompt_ids = _make_context_prompt(base_prompt_ids, ctx_len)
+    device = runner.device
+    block_size = runner.block_pool.block_size
+    total_blocks = runner.block_pool.num_blocks
+
+    w_cache, _ = runner.prefill(prompt_ids)
+    synchronize_device(device)
+    barrier()
+    w_cache.free()
+
+    t0 = time.perf_counter()
+    p_cache, _ = runner.prefill(prompt_ids)
+    synchronize_device(device)
+    barrier()
+    prefill_ms = (time.perf_counter() - t0) * 1e3
+    p_cache.free()
+    _log(
+        rank,
+        f"  [TP={world_size} LONG CTX={ctx_len:4d} bs={block_size:3d} PREFILL b=1] "
+        f"prefill={prefill_ms:.2f} ms  ({ctx_len / (prefill_ms / 1e3):.1f} tok/s)",
+    )
+
+    for bsz in batch_sizes:
+        pages_per_seq = math.ceil((ctx_len + warmup_steps + measure_steps + 2) / block_size)
+        if bsz * pages_per_seq > total_blocks:
+            _log(
+                rank,
+                f"  [TP={world_size} LONG CTX={ctx_len:4d} bs={block_size:3d} ASYNC b={bsz:2d}] "
+                f"skipped (needs {bsz * pages_per_seq} blocks > {total_blocks})",
+            )
+            continue
+
+        cache = PagedKVCache(runner.block_pool)
+        for _ in range(bsz):
+            cache.add_request_slot()
+        cu_q = [i * ctx_len for i in range(bsz + 1)]
+        prefill_logits = runner.forward_step_packed(
+            cache, prompt_ids * bsz, cu_q, [0] * bsz, last_rows_only=True
+        )
+        decode_cu_q = list(range(bsz + 1))
+        rows = tuple(range(bsz))
+        dev_tokens = DeviceTokens(prefill_logits[0].argmax(dim=-1), rows)
+
+        for _ in range(warmup_steps):
+            step_logits = runner.forward_step_packed(
+                cache, dev_tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            dev_tokens = DeviceTokens(step_logits[0].argmax(dim=-1), rows)
+        synchronize_device(device)
+        barrier()
+
+        t1 = time.perf_counter()
+        for _ in range(measure_steps):
+            step_logits = runner.forward_step_packed(
+                cache, dev_tokens, decode_cu_q, cache.seq_lens_list(), last_rows_only=True
+            )
+            dev_tokens = DeviceTokens(step_logits[0].argmax(dim=-1), rows)
+        synchronize_device(device)
+        barrier()
+        total_ms = (time.perf_counter() - t1) * 1e3
+        cache.free()
+
+        ms_per_step = total_ms / measure_steps
+        tok_per_s = (bsz * measure_steps) / (total_ms / 1e3)
+        _log(
+            rank,
+            f"  [TP={world_size} LONG CTX={ctx_len:4d} bs={block_size:3d} ASYNC b={bsz:2d}] "
+            f"step={ms_per_step:.2f} ms/step  throughput={tok_per_s:.1f} tok/s",
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Multi-chip TorchTPU TP E2E parity + benchmark")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 8, 16, 32])
+    parser.add_argument("--block-size", type=int, default=16)
+    parser.add_argument("--context-lens", nargs="+", type=int, default=[])
     parser.add_argument("--warmup-steps", type=int, default=4)
     parser.add_argument("--measure-steps", type=int, default=32)
-    parser.add_argument("--num-blocks", type=int, default=512)
+    parser.add_argument("--num-blocks", type=int, default=0, help="0 auto-sizes for context-lens")
     parser.add_argument("--profile-dir", type=Path, default=None)
     parser.add_argument("--compile", action="store_true", help="Benchmark static TPU compile")
     args = parser.parse_args()
@@ -249,13 +356,20 @@ def main() -> int:
             torch._dynamo.config.allow_unspec_int_on_nn_module = True
             torch._dynamo.config.recompile_limit = 64
 
+        extra_tokens = args.warmup_steps + args.measure_steps + 16
+        max_ctx = max(args.context_lens, default=256)
+        max_bsz = max(args.batch_sizes, default=32)
+        auto_blocks = max(512, max_bsz * math.ceil((max_ctx + extra_tokens) / args.block_size) + 64)
+        num_blocks = args.num_blocks if args.num_blocks > 0 else auto_blocks
+        page_buckets = _page_buckets_for(args.block_size, args.context_lens, extra_tokens)
+
         t_load = time.perf_counter()
         runner = ModelRunner.from_pretrained(
             args.model,
             device="tpu",
             attention_backend="tpu_pallas",
-            num_blocks=args.num_blocks,
-            block_size=16,
+            num_blocks=num_blocks,
+            block_size=args.block_size,
         )
         barrier()
         load_s = time.perf_counter() - t_load
@@ -263,6 +377,7 @@ def main() -> int:
             rank,
             f"  Loaded {args.model} across TP={world_size} in {load_s:.1f}s "
             f"(local_kv_heads={runner.block_pool.num_kv_heads}, "
+            f"block_size={args.block_size}, num_blocks={num_blocks}, "
             f"kv_layout={runner.block_pool.kv_layout!r}, dtype={runner.block_pool.dtype})",
         )
 
@@ -303,7 +418,7 @@ def main() -> int:
             batch_buckets = tuple(sorted(set(args.batch_sizes) | {1, 8}))
             runner.enable_tpu_compiled_decode(
                 batch_buckets=batch_buckets,
-                page_buckets=(16, 64),
+                page_buckets=page_buckets,
             )
 
             # Static compiled parity vs eager on step 0 and step 5.
@@ -385,6 +500,18 @@ def main() -> int:
                     f"  [TP={world_size} ASYNC b={bsz:2d}] "
                     f"step={async_m['decode_ms_per_step']:.2f} ms/step  "
                     f"throughput={async_m['decode_tok_per_s']:.1f} tok/s",
+                )
+
+            for ctx_len in args.context_lens:
+                _benchmark_long_context(
+                    runner,
+                    prompt_ids,
+                    ctx_len=ctx_len,
+                    batch_sizes=args.batch_sizes,
+                    warmup_steps=args.warmup_steps,
+                    measure_steps=args.measure_steps,
+                    rank=rank,
+                    world_size=world_size,
                 )
 
         barrier()

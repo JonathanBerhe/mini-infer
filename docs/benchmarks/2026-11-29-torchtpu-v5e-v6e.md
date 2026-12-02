@@ -1,14 +1,14 @@
 # TorchTPU on TPU v5e and TPU v6e: end-to-end ModelRunner parity, static bucketing, Pallas tuning, and async pipelining
 
-Date: 2026-11-29
-Hardware: Spot GCP `v5litepod-1` (`us-west1-c`, runtime `v2-alpha-tpuv5-lite`) and Spot GCP `v6e-1` (`europe-west4-a`, runtime `v2-alpha-tpuv6e`)
+Date: 2026-11-29 (updated 2026-12-02)
+Hardware: Spot GCP `v5litepod-1` (`us-west1-c`), `v5litepod-4` (`us-south1-a`), `v6e-1` (`europe-west4-a`), and `v6e-4` (`europe-west4-a`)
 Software: `torch==2.15.0+cpu`, `torch-tpu==0.3.0`, `libtpu==0.0.53.2`, `jax==0.10.2`, `transformers==5.24.1`
-Model: `Qwen/Qwen2.5-0.5B-Instruct` (`bfloat16`, `block_size=16`, `num_blocks=256` in Phase 2/3, `512` in Phase 4/5/6)
-Runner: `scripts/tpu/run_torchtpu_e2e.py` via `scripts/tpu/gcp_run.sh`
+Models: `Qwen/Qwen2.5-0.5B-Instruct` (`bfloat16`, single-chip) and `Qwen/Qwen2.5-7B-Instruct` (`bfloat16`, `TP=4`)
+Runners: `scripts/tpu/run_torchtpu_e2e.py` and `scripts/tpu/run_torchtpu_tp_e2e.py` via `scripts/tpu/gcp_run.sh`
 
 ## What this measures
 
-This report records end-to-end `ModelRunner` runs on real TPU hardware through TorchTPU (ADR-060). Every run executes the standard PyTorch `Qwen2ForCausalLM` model on `device="tpu"` with no JAX model rewrite. The runs track five optimization stages:
+This report records end-to-end `ModelRunner` runs on real TPU hardware through TorchTPU (ADR-060). Every run executes standard PyTorch models on `device="tpu"` with no JAX model rewrite. The runs track eight optimization stages:
 
 1. Phase 2 baseline: materialized PyTorch SDPA (`torch`) vs ADR-024 Pallas paged attention (`tpu_pallas`) over a 6D `"heads_first"` `BlockPool`.
 2. Phase 3 static bucketing: standalone per-layer 4D KV leaf tensors plus `TpuCompiledDecode` with fixed `(batch, max_pages)` buckets and `PagedKVCache.begin_static_step`.
@@ -17,6 +17,7 @@ This report records end-to-end `ModelRunner` runs on real TPU hardware through T
 5. Phase 6 non-blocking H2D pipelining: `non_blocking=True` on TPU copies with a 4-slot host `staging_ring` in `StaticStep` so CPU step preparation overlaps TPU execution completely.
 6. Phase 7 multi-chip tensor parallelism: `TP=4` on `Qwen/Qwen2.5-7B-Instruct` across `v5litepod-4` with `tpu_dist`, sharded KV heads, CPU-staged weight slicing, `tpu_pallas`, and `TpuCompiledDecode`.
 7. Phase 8 SPMD collective fusion: non-persistent rank-bound buffers in `VocabParallelEmbedding`, `@torch.tpu.distributed.spmd_safe` in `TpuCompiledDecode`, and `TORCH_TPU_SPMD_HANDSHAKE_STAGE=COMPILE_STAGE`.
+8. Phase 9 prefill, KV scatter, and TPU page-size tuning: GQA-grouped, Q-tiled, causal-skipping Pallas prefill and mixed kernels, 3-axis heads-first KV scatter, `page_bucket=4`, non-blocking `DeviceTokens.gather()` on TPU, and TPU-native `block_size=64` and `128` on Spot `v6e-1` and `v6e-4`.
 
 ## Phase 2 baseline results (batch size 1, 6D KV pool)
 
@@ -126,13 +127,68 @@ Three points stand out in the Phase 8 rank-0 XProf traces:
 2. CPU enqueue time dropped from `6.0 ms/step` to `1.70` to `1.83 ms/step`, hidden behind TPU compute. Inter-step TPU gaps dropped to `0.034` to `0.056 ms`. TPU duty cycle reached `99.2%` to `99.4%` across all four chips.
 3. On four TPU v5e chips (`3,276 GB/s` aggregate HBM bandwidth), streaming `15.2 GB` of `bfloat16` weights has a `4.64 ms` floor. End-to-end `b=1` decode ran in `5.55 ms` (`83.6%` of raw HBM speed of light), and `b=32` reached `4,620.0 tok/s`.
 
+## Phase 9 long-context and TPU v6e results (`v6e-1` and `v6e-4`)
+
+Phase 9 upgraded `pallas_paged_prefill_attention` and `pallas_paged_mixed_attention` with GQA head grouping, power-of-two query tiling (`bq <= 128`, `q_per_kv * bq <= 512`), causal upper-triangle page skipping, and parallel `dimension_semantics`. It also switched heads-first KV scatter writes to index all three leading axes (`head_ids`, `block_ids`, `slots`) so XLA avoids `{3,0,2,1}` layout transposes when `num_kv_heads > 1`, lowered the smallest default page bucket to `4`, and enabled `non_blocking=True` in `DeviceTokens.gather()` on TPU.
+
+### Single-chip TPU v6e-1 page-size sweep (`Qwen/Qwen2.5-0.5B-Instruct`, ~830 MB KV pool)
+
+Each run sized `num_blocks` to hold 32 concurrent 2,048-token sequences (`4,288` blocks at `block_size=16`, `1,120` at `64`, `608` at `128`). The `block_size=128` run also includes the 3-axis KV scatter fix and `page_bucket=4`.
+
+| Workload (`v6e-1`, `tpu_pallas`, async decode) | `block_size=16` | `block_size=64` | `block_size=128` (with scatter + bucket=4) | Speedup (`128` vs `16`) |
+|---|---|---|---|---|
+| Short context decode (`b=32`) | 11.37 ms (2,814.8 tok/s) | 11.20 ms (2,858.2 tok/s) | 6.69 ms (4,782.7 tok/s) | 1.70x |
+| Context 1,024 prefill (`b=1`) | 71.56 ms (14,309.9 tok/s) | 66.02 ms (15,509.4 tok/s) | 70.70 ms (14,483.8 tok/s) | 1.01x |
+| Context 1,024 decode (`b=8`) | 26.89 ms (297.5 tok/s) | 12.86 ms (622.1 tok/s) | 8.01 ms (998.9 tok/s) | 3.36x |
+| Context 1,024 decode (`b=16`) | 46.95 ms (340.8 tok/s) | 17.85 ms (896.2 tok/s) | 10.29 ms (1,554.2 tok/s) | 4.56x |
+| Context 1,024 decode (`b=32`) | 86.47 ms (370.1 tok/s) | 27.95 ms (1,144.9 tok/s) | 13.61 ms (2,351.2 tok/s) | 6.35x |
+| Context 2,048 prefill (`b=1`) | 136.91 ms (14,958.8 tok/s) | 76.72 ms (26,693.5 tok/s) | 74.70 ms (27,414.7 tok/s) | 1.83x |
+| Context 2,048 decode (`b=8`) | 36.28 ms (220.5 tok/s) | 15.42 ms (518.8 tok/s) | 9.90 ms (808.1 tok/s) | 3.66x |
+| Context 2,048 decode (`b=16`) | 65.55 ms (244.1 tok/s) | 22.98 ms (696.3 tok/s) | 14.07 ms (1,137.2 tok/s) | 4.66x |
+| Context 2,048 decode (`b=32`) | 123.66 ms (258.8 tok/s) | 38.20 ms (837.7 tok/s) | 22.41 ms (1,427.7 tok/s) | 5.52x |
+
+Every run printed `ALL PASS` with `async_matches_sync=True`, `step0_cos=0.9999186`, and `step5_cos=0.9999426`. XProf traces showed two causes behind the speedup:
+
+1. Each Pallas decode grid step carries about `0.55 us` of fixed DMA setup overhead on TPU. Raising `block_size` from `16` to `128` cuts page count by `8x` and fills the 128-lane TPU tile, speeding up 1,024-token `b=32` decode by `6.35x` and 2,048-token `b=32` decode by `5.52x`.
+2. Before the 3-axis scatter fix, `k_pool[:, block_ids, slots]` forced XLA to copy the entire 830 MB KV pool through layout `{3,0,2,1}` on every layer (`6.6 ms/step` overhead on the 4,288-block pool). Indexing `(head_ids, block_ids, slots)` removes that `{3,0,2,1}` transpose.
+
+### Multi-chip TPU v6e-4 TP=4 results (`Qwen/Qwen2.5-7B-Instruct`, `block_size=128`)
+
+Spot `v6e-4` (`europe-west4-a`, 4x Trillium chips, `6.4 TB/s` aggregate HBM bandwidth, `num_blocks=608`, `block_size=128`) ran `Qwen/Qwen2.5-7B-Instruct` with SPMD collective fusion and `page_bucket=4`.
+
+| Workload (`TP=4`, `Qwen/Qwen2.5-7B-Instruct`, `v6e-4`, `block_size=128`) | Batch size | Step latency (ms) | Throughput (tok/s) | TPU duty cycle |
+|---|---|---|---|---|
+| Short context sync decode | 1 | 7.61 | 131.4 | n/a |
+| Short context sync decode | 8 | 6.21 | 1,287.4 | n/a |
+| Short context sync decode | 16 | 6.41 | 2,496.6 | n/a |
+| Short context sync decode | 32 | 6.50 | 4,925.0 | n/a |
+| Short context async decode | 1 | 6.87 | 145.5 | 99.5% |
+| Short context async decode | 8 | 5.28 | 1,515.5 | 99.4% |
+| Short context async decode | 16 | 5.33 | 3,003.5 | n/a |
+| Short context async decode | 32 | 5.40 | 5,928.2 | 99.1% |
+| Context 1,024 async decode | 8 | 5.30 | 1,510.0 | n/a |
+| Context 1,024 async decode | 16 | 5.45 | 2,935.8 | n/a |
+| Context 1,024 async decode | 32 | 7.23 | 4,423.5 | n/a |
+| Context 2,048 async decode | 8 | 5.42 | 1,477.0 | n/a |
+| Context 2,048 async decode | 16 | 6.94 | 2,305.1 | n/a |
+| Context 2,048 async decode | 32 | 10.60 | 3,017.9 | n/a |
+
+All four ranks agreed on eager greedy outputs (`ranks_agree=True`). Static compiled logits matched eager at cosine `0.9999472` on step 0 and `0.9998020` on step 5, with `async_matches_sync=True` and overall status `ALL PASS`.
+
+Rank-0 XProf traces on `v6e-4` confirmed:
+
+1. At `b=32` (short context, `page_bucket=4`), all 28 `pallas_decode` calls took `0.491 ms` total (`17.5 us/layer`), all 56 KV `scatter` writes took `0.125 ms` total (`2.2 us/write`), all 58 ICI `all-reduce` collectives took `0.702 ms`, and zero KV layout copies ran. Steady-state TPU duty cycle stayed between `99.1%` and `99.5%` (`0.038` to `0.057 ms` inter-step gaps).
+2. At `b=8` and `b=32`, `block_size=128` kept 1,024-token decode at `5.30 ms/step` (`1,510.0 tok/s`) and `7.23 ms/step` (`4,423.5 tok/s`), and served 65,536 cached KV tokens (`b=32`, context 2,048) at `3,017.9 tok/s`.
+3. At `b=1`, XLA lowered the single-element KV scatter on the 608-block (`20 MB/tensor`) pool into a non-aliased copy (`2.12 ms` across 51 copies), making `b=1` (`6.87 ms`) slower than `b=8` (`5.28 ms`). Padding `b=1` into `batch_bucket=2` avoids this 1-element scatter copy when single-stream latency on large pools is the priority.
+
 ## Hardware compatibility notes
 
 1. `torch.tpu.is_available()` is an internal PrivateUse1 hook in `torch-tpu==0.3.0` and raises `RuntimeError`. `src/mini_infer/device.py` uses `torch.accelerator.is_available()` and `torch.accelerator.synchronize()` first.
 2. `torch.tpu.pallas.jax_op` reads runtime function annotations and rejects `Any`. `src/mini_infer/backends/tpu/torchtpu_ops.py` assigns real `jax.Array` runtime annotations before registration.
 3. On both TPU v5e and TPU v6e, `tpu_pallas` matches `torch` at cosine above `0.9998`. It also matches 2 of 3 FP32 CPU golden samples completely (11/16 on sample 0 on v5e, 13/16 on v6e).
+4. For `head_dim < 128` (such as `Qwen2.5-0.5B` with `head_dim=64`), XLA default layout assignment places `num_blocks` minormost (`{1,3,2,0}`). Models with `head_dim >= 128` (`Qwen2.5-7B/14B/32B`, `Llama-3`, `Qwen3`) naturally keep `{3,2,1,0}` with zero KV pool copies.
 
 ## Next optimization steps
 
-1. Re-run Phase 6 and Phase 8 on TPU v6e (`v6e-1` and `v6e-4`) once capacity opens to record `99%` duty-cycle throughput at `1.6 TB/s` per chip.
-2. Test longer context buckets (`max_pages=64` and `256`) and multi-page Pallas tiling for long-context decode.
+1. Compile bucketed prefill shapes for multi-chip `TP=4` so 1,024-token and 2,048-token prefill fuse ICI collectives like decode does.
+2. Evaluate `pages_per_compute_block` inside Pallas decode for 8K to 32K context lengths.

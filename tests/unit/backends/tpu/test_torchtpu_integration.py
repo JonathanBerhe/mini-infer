@@ -752,3 +752,24 @@ def test_vocab_embedding_spmd_buffers_and_spmd_safe_predicate() -> None:
     m_with_bias = torch.nn.Sequential(RowParallelLinear(8, 8, bias=True))
     assert _model_is_spmd_safe(m_no_bias) is True
     assert _model_is_spmd_safe(m_with_bias) is False
+
+
+def test_device_tokens_gather_uses_non_blocking_on_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-contiguous `DeviceTokens.gather()` passes `non_blocking=True` on TPU."""
+    from mini_infer.engine import device_tokens as dt_mod
+    from mini_infer.engine.device_tokens import DeviceTokens
+
+    seen_non_blocking: list[bool] = []
+    orig_to = torch.Tensor.to
+
+    def _recording_to(self: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        seen_non_blocking.append(bool(kwargs.get("non_blocking", False)))
+        return orig_to(self, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(dt_mod, "is_tpu_device", lambda _d: True)
+    monkeypatch.setattr(torch.Tensor, "to", _recording_to)
+
+    tokens = DeviceTokens(torch.tensor([10, 20, 30, 40]), rows=(0, 2, 3))
+    gathered = tokens.gather()
+    assert gathered.tolist() == [10, 30, 40]
+    assert seen_non_blocking == [True]
