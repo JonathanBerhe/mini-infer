@@ -53,8 +53,6 @@ def paged_decode_graph_blocker(
         return f"the {name} needs FlashInfer, which this process cannot import"
     if block_pool.kv_quant not in (None, "fp8"):
         return f"the {name} writes uncompressed or fp8 KV pools only"
-    if any(spec != "full" for spec in block_pool.layer_attention):
-        return f"the {name} plans one attention call per step, so every layer must be full"
     shapes = {
         (block_pool.num_kv_heads_for_layer(i), block_pool.head_dim_for_layer(i))
         for i in range(block_pool.num_layers)

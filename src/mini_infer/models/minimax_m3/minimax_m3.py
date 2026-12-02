@@ -32,6 +32,10 @@ import torch
 from torch import nn
 
 from mini_infer.cache.block_pool import StreamSpec
+from mini_infer.cache.flashinfer_backend import (
+    flashinfer_paged_stream_forward,
+    supports_flashinfer_backend,
+)
 from mini_infer.cache.packed_attention import packed_attention_torch
 from mini_infer.cache.paged_attention import paged_attention_decode_batched
 from mini_infer.distributed.embedding import VocabParallelEmbedding
@@ -202,13 +206,11 @@ class _MiniMaxM3Attention(nn.Module):
             if sparse
             else None
         )
-        # Opt-in paged decode kernels (off by default; the end-to-end A/B gates
-        # default-on). When on, pure decode steps read K/V directly from the
-        # pool blocks: sparse layers read ONLY the indexer-selected blocks
-        # (`msa_paged_decode`), dense layers walk the full history
-        # (`paged_attention_decode_batched`). Prefill and mixed batches always
-        # take the materialized torch path. Single-rank only for now.
-        self.use_decode_kernel = False
+        # Paged decode kernels (on by default). Pure decode steps read K/V
+        # directly from pool blocks: sparse layers read only indexer-selected
+        # blocks (`msa_paged_decode`), and dense layers use FlashInfer on CUDA
+        # or `paged_attention_decode_batched` otherwise.
+        self.use_decode_kernel = True
 
     def forward(
         self,
@@ -245,6 +247,22 @@ class _MiniMaxM3Attention(nn.Module):
         ):
             attn_packed = self._forward_decode_paged(
                 hidden_states, cos, sin, past_key_values, cu_seqlens_q, queries_packed, paged_ctx
+            )
+        elif (
+            self.indexer is None
+            and supports_flashinfer_backend(queries_packed.device)
+            and queries_packed.dtype in (torch.bfloat16, torch.float16)
+            and self.head_dim <= 256
+        ):
+            k_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "k")
+            v_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "v")
+            attn_packed = flashinfer_paged_stream_forward(
+                queries_packed,
+                k_pool,
+                v_pool,
+                past_key_values,
+                cu_seqlens_q,
+                self.softmax_scale,
             )
         else:
             block_mask: list[torch.Tensor] | None = None
@@ -292,22 +310,14 @@ class _MiniMaxM3Attention(nn.Module):
         cu_seqlens_q: torch.Tensor,
         paged_ctx: dict[str, Any] | None = None,
     ) -> bool:
-        """Paged decode path applies to pure decode steps only (every request
-        contributes exactly one token), single rank, with the index block a
-        multiple of the pool block. Everything else takes the torch path.
-
-        The pure-decode test reads a device tensor (one host sync); the model
-        forward hoists it into `paged_ctx` once per step so the check does not
-        sync once per layer.
-        """
-        from mini_infer.distributed.group import get_world_size
-
-        if get_world_size() != 1:
-            return False
+        """Return True for pure decode steps whose index block divides evenly by pool block."""
         if paged_ctx is not None and "pure_decode" in paged_ctx:
             pure_decode = bool(paged_ctx["pure_decode"])
         else:
-            pure_decode = bool((cu_seqlens_q[1:] - cu_seqlens_q[:-1] == 1).all())
+            qo = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
+            pure_decode = len(qo) > 1 and all(
+                qo[i + 1] - qo[i] == 1 for i in range(len(qo) - 1)
+            )
             if paged_ctx is not None:
                 paged_ctx["pure_decode"] = pure_decode
         if not pure_decode:
@@ -328,40 +338,56 @@ class _MiniMaxM3Attention(nn.Module):
         queries_packed: torch.Tensor,
         paged_ctx: dict[str, Any] | None = None,
     ) -> torch.Tensor:
-        """Decode step via paged reads, no K/V materialization.
-
-        Sparse layers: `select_cached` picks the blocks (the exact routine the
-        oracle's mask path uses), then `msa_paged_decode` attends over only the
-        selected blocks. Dense layers: the standard paged decode kernel over
-        the full history. `queries_packed` is `(B, num_heads_local, head_dim)`
-        because a pure decode step has one token per request. `paged_ctx` is
-        the per-step `(block_tables, seq_lens)` hoisted by the model forward
-        (they are layer-invariant; rebuilding them per layer is pure host
-        overhead on the decode hot path).
-        """
+        """Decode step via paged reads with no K/V materialization."""
         device = queries_packed.device
+        k_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "k")
+        v_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "v")
+        if self.indexer is None:
+            if (
+                supports_flashinfer_backend(device)
+                and queries_packed.dtype in (torch.bfloat16, torch.float16)
+                and self.head_dim <= 256
+            ):
+                return flashinfer_paged_stream_forward(
+                    queries_packed,
+                    k_pool,
+                    v_pool,
+                    past_key_values,
+                    cu_seqlens_q,
+                    self.softmax_scale,
+                )
+            if paged_ctx is not None and "block_tables" in paged_ctx:
+                block_tables = paged_ctx["block_tables"]
+                seq_lens = paged_ctx["seq_lens"]
+            else:
+                block_tables = past_key_values.block_tables_per_request_tensor(device)
+                seq_lens = past_key_values.seq_lens_list()
+                if paged_ctx is not None:
+                    paged_ctx["block_tables"] = block_tables
+                    paged_ctx["seq_lens"] = seq_lens
+            return paged_attention_decode_batched(
+                queries_packed, k_pool, v_pool, block_tables, seq_lens
+            )
         if paged_ctx is not None and "block_tables" in paged_ctx:
             block_tables = paged_ctx["block_tables"]
             seq_lens = paged_ctx["seq_lens"]
         else:
-            # This runs after this layer's k/v appends, so counts include the
-            # step's token and any block allocated for it (layer 0 allocates).
             block_tables = past_key_values.block_tables_per_request_tensor(device)
             seq_lens = past_key_values.seq_lens_list()
             if paged_ctx is not None:
                 paged_ctx["block_tables"] = block_tables
                 paged_ctx["seq_lens"] = seq_lens
-        k_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "k")
-        v_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "v")
-        if self.indexer is None:
-            return paged_attention_decode_batched(
-                queries_packed, k_pool, v_pool, block_tables, seq_lens
-            )
         selections = self.indexer.select_cached(
             hidden_states, cos, sin, past_key_values, cu_seqlens_q, self.layer_idx
         )
-        # Decode: one query row each; keep the per-index-head axis -> (h, topk).
-        selected = [ids[:, 0, :] for ids, _ in selections]
+        from mini_infer.distributed.group import get_rank, get_world_size
+
+        if get_world_size() > 1:
+            local_kv = k_pool.shape[2]
+            kv_start = get_rank() * local_kv
+            selected = [ids[kv_start : kv_start + local_kv, 0, :] for ids, _ in selections]
+        else:
+            selected = [ids[:, 0, :] for ids, _ in selections]
         return msa_paged_decode(
             queries_packed,
             k_pool,
@@ -500,19 +526,19 @@ class MiniMaxM3ForCausalLM(BaseCausalLM):
         position_ids: torch.Tensor,
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        logits_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.model.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(x, position_ids)
-        # Shared per-step paged-decode context: block tables + seq lens are
-        # layer-invariant AFTER layer 0's append (which does the step's block
-        # allocation), so layer 0's kernel path populates this dict once and
-        # the remaining layers reuse it instead of rebuilding per layer.
         paged_ctx: dict[str, Any] | None = None
         first_attn = self.model.layers[0].self_attn
         if isinstance(first_attn, _MiniMaxM3Attention) and first_attn.use_decode_kernel:
             paged_ctx = {}
         for layer in self.model.layers:
             x = layer(x, (cos, sin), past_key_values, cu_seqlens_q, paged_ctx)
+        if logits_rows is not None:
+            x = x.index_select(1, logits_rows)
         x = self.model.norm(x)
         logits: torch.Tensor = self.lm_head(x)
         return logits

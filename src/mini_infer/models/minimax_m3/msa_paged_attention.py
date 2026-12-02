@@ -320,12 +320,11 @@ if _TRITON_AVAILABLE:
                     + d_offsets[None, :] * stride_kv_d
                 )
                 v = tl.load(V_pool_ptr + v_offsets, mask=mask[:, None], other=0.0)
-                # PV in fp32 (weights are fp32; upcast V) to stay closest to
-                # the oracle; the kernel is bandwidth-bound at these sizes, so
-                # the slower fp32 MMA is not on the critical path.
-                acc = acc * alpha[:, None] + tl.dot(
-                    p, v.to(tl.float32), input_precision="ieee", out_dtype=tl.float32
-                )
+                if V_pool_ptr.dtype.element_ty == tl.float32:
+                    pv = tl.dot(p, v, input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    pv = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
+                acc = acc * alpha[:, None] + pv
                 m_i = m_new
 
         out = acc / l_i[:, None]
@@ -335,6 +334,110 @@ if _TRITON_AVAILABLE:
             + d_offsets[None, :] * stride_o_d
         )
         tl.store(Out_ptr + out_offsets, out.to(Out_ptr.dtype.element_ty))
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _msa_paged_decode_split_kernel(  # type: ignore[no-untyped-def]
+        Q_ptr,
+        K_pool_ptr,
+        V_pool_ptr,
+        pool_ids_ptr,
+        base_pos_ptr,
+        seq_lens_ptr,
+        Partial_acc_ptr,  # (B, num_q_heads, NUM_SPLITS, HEAD_DIM) fp32
+        Partial_m_ptr,  # (B, num_q_heads, NUM_SPLITS) fp32
+        Partial_l_ptr,  # (B, num_q_heads, NUM_SPLITS) fp32
+        max_entries,
+        entries_per_split,
+        num_splits,
+        stride_q_b,
+        stride_q_h,
+        stride_q_d,
+        stride_kv_blk,
+        stride_kv_pos,
+        stride_kv_h,
+        stride_kv_d,
+        stride_pa_b,
+        stride_pa_h,
+        stride_pa_s,
+        stride_pa_d,
+        stride_pm_b,
+        stride_pm_h,
+        stride_pm_s,
+        GROUP: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        POOL_BLOCK_SIZE: tl.constexpr,
+        SCALE: tl.constexpr,
+    ) -> None:
+        """Split-KV MSA decode kernel: one program per (request, kv_head, split)."""
+        req_idx = tl.program_id(0)
+        kv_h = tl.program_id(1)
+        split_idx = tl.program_id(2)
+        num_kv_heads = tl.num_programs(1)
+
+        seq_len = tl.load(seq_lens_ptr + req_idx)
+
+        g_offsets = tl.arange(0, GROUP)
+        d_offsets = tl.arange(0, HEAD_DIM)
+        q_offsets = (
+            req_idx * stride_q_b
+            + (kv_h * GROUP + g_offsets[:, None]) * stride_q_h
+            + d_offsets[None, :] * stride_q_d
+        )
+        q = tl.load(Q_ptr + q_offsets)
+
+        m_i = tl.full([GROUP], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([GROUP], dtype=tl.float32)
+        acc = tl.zeros([GROUP, HEAD_DIM], dtype=tl.float32)
+
+        pos_in_block = tl.arange(0, POOL_BLOCK_SIZE)
+        entry_offset = (req_idx * num_kv_heads + kv_h) * max_entries
+        start_entry = split_idx * entries_per_split
+        end_entry = tl.minimum(start_entry + entries_per_split, max_entries)
+
+        for entry in range(start_entry, end_entry):
+            base = tl.load(base_pos_ptr + entry_offset + entry)
+            if base >= 0:
+                block_id = tl.load(pool_ids_ptr + entry_offset + entry)
+                global_pos = base + pos_in_block
+                mask = global_pos < seq_len
+
+                k_offsets = (
+                    block_id * stride_kv_blk
+                    + pos_in_block[:, None] * stride_kv_pos
+                    + kv_h * stride_kv_h
+                    + d_offsets[None, :] * stride_kv_d
+                )
+                k = tl.load(K_pool_ptr + k_offsets, mask=mask[:, None], other=0.0)
+                scores = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * SCALE
+                scores = tl.where(mask[None, :], scores, -float("inf"))
+
+                m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+                alpha = tl.exp(m_i - m_new)
+                p = tl.exp(scores - m_new[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+
+                v = tl.load(V_pool_ptr + k_offsets, mask=mask[:, None], other=0.0)
+                if V_pool_ptr.dtype.element_ty == tl.float32:
+                    pv = tl.dot(p, v, input_precision="ieee", out_dtype=tl.float32)
+                else:
+                    pv = tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)
+                acc = acc * alpha[:, None] + pv
+                m_i = m_new
+
+        pa_offsets = (
+            req_idx * stride_pa_b
+            + (kv_h * GROUP + g_offsets[:, None]) * stride_pa_h
+            + split_idx * stride_pa_s
+            + d_offsets[None, :] * stride_pa_d
+        )
+        tl.store(Partial_acc_ptr + pa_offsets, acc)
+        pm_offsets = (
+            req_idx * stride_pm_b
+            + (kv_h * GROUP + g_offsets) * stride_pm_h
+            + split_idx * stride_pm_s
+        )
+        tl.store(Partial_m_ptr + pm_offsets, m_i)
+        tl.store(Partial_l_ptr + pm_offsets, l_i)
 
 
 def msa_paged_decode_triton(
@@ -390,6 +493,61 @@ def msa_paged_decode_triton(
     max_entries = pool_ids.shape[2]
 
     q_c = q.contiguous()
+    if batch * num_kv_heads < 32 and max_entries >= 32:
+        num_splits = min(max(1, 64 // max(batch * num_kv_heads, 1)), max_entries // 8, 16)
+    else:
+        num_splits = 1
+
+    if num_splits > 1:
+        entries_per_split = (max_entries + num_splits - 1) // num_splits
+        partial_acc = torch.empty(
+            (batch, num_q_heads, num_splits, head_dim), dtype=torch.float32, device=q.device
+        )
+        partial_m = torch.empty(
+            (batch, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+        )
+        partial_l = torch.empty(
+            (batch, num_q_heads, num_splits), dtype=torch.float32, device=q.device
+        )
+        grid_split = (batch, num_kv_heads, num_splits)
+        _msa_paged_decode_split_kernel[grid_split](
+            q_c,
+            k_pool_layer,
+            v_pool_layer,
+            pool_ids,
+            base_pos,
+            seq_lens_t,
+            partial_acc,
+            partial_m,
+            partial_l,
+            max_entries,
+            entries_per_split,
+            num_splits,
+            q_c.stride(0),
+            q_c.stride(1),
+            q_c.stride(2),
+            k_pool_layer.stride(0),
+            k_pool_layer.stride(1),
+            k_pool_layer.stride(2),
+            k_pool_layer.stride(3),
+            partial_acc.stride(0),
+            partial_acc.stride(1),
+            partial_acc.stride(2),
+            partial_acc.stride(3),
+            partial_m.stride(0),
+            partial_m.stride(1),
+            partial_m.stride(2),
+            GROUP=group,
+            HEAD_DIM=head_dim,
+            POOL_BLOCK_SIZE=pool_block_size,
+            SCALE=scale,
+        )
+        m_global = partial_m.max(dim=2, keepdim=True).values
+        weights = torch.where(partial_l > 0.0, torch.exp(partial_m - m_global), 0.0)
+        denom = (partial_l * weights).sum(dim=2, keepdim=True).clamp_min(1e-30)
+        out_f32 = (partial_acc * weights.unsqueeze(-1)).sum(dim=2) / denom
+        return out_f32.to(q.dtype)
+
     out = torch.empty((batch, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
     grid = (batch, num_kv_heads)
     _msa_paged_decode_kernel[grid](

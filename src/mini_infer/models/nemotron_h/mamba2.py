@@ -28,6 +28,12 @@ from __future__ import annotations
 import torch
 from torch.nn import functional
 
+from mini_infer.models.nemotron_h.mamba2_prefill_kernel import (
+    ssd_chunk_state_scan_triton,
+    ssd_decay_matrix_triton,
+    supports_mamba2_prefill_kernel,
+)
+
 
 def mamba_conv_prefill(
     x: torch.Tensor,
@@ -144,6 +150,7 @@ def ssd_chunked(
     *,
     chunk_size: int,
     initial_state: torch.Tensor | None = None,
+    compute_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The same SSM in chunks (state-space duality). Arguments as `ssd_recurrent`.
 
@@ -152,6 +159,9 @@ def ssd_chunked(
     state at each chunk end is carried, and `y_l` adds `exp(decay since the
     chunk start) * h_start C_l`. Padding positions get `dt = 0`, so they
     neither decay nor add to the state.
+
+    When `compute_dtype` is bfloat16 or float16 on CUDA, the chunk matmuls run
+    on tensor cores while decay, state accumulation, and outputs stay in fp32.
     """
     batch, seq_len, heads, head_dim = x.shape
     state_size = b.shape[-1]
@@ -163,35 +173,67 @@ def ssd_chunked(
         c = functional.pad(c, (0, 0, 0, 0, 0, pad))
     n_chunks = (seq_len + pad) // chunk_size
     shape = (batch, n_chunks, chunk_size, heads)
-    values = (x * dt[..., None]).reshape(*shape, head_dim)
-    keys = b.reshape(*shape, state_size)
-    queries = c.reshape(*shape, state_size)
-    log_decay = (dt * a).reshape(shape).permute(0, 3, 1, 2)  # (batch, heads, chunks, L)
+
+    # Permute once to `(batch, heads, n_chunks, chunk_size, dim)` for batched matmul.
+    values = (x * dt[..., None]).reshape(*shape, head_dim).permute(0, 3, 1, 2, 4).contiguous()
+    keys = b.reshape(*shape, state_size).permute(0, 3, 1, 2, 4).contiguous()
+    queries = c.reshape(*shape, state_size).permute(0, 3, 1, 2, 4).contiguous()
+    log_decay = (dt * a).reshape(shape).permute(0, 3, 1, 2).contiguous()
     log_decay_cum = torch.cumsum(log_decay, dim=-1)
 
-    # Intra-chunk: masked "attention" of C against B, applied to dt * x.
-    decay_matrix = torch.exp(_segment_sum(log_decay))  # (batch, heads, chunks, L, L)
-    scores = torch.einsum("bclhn,bcshn->bhcls", queries, keys) * decay_matrix
-    y_diag = torch.einsum("bhcls,bcshp->bclhp", scores, values)
+    use_triton = supports_mamba2_prefill_kernel(x.device, chunk_size)
+    use_half = x.device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
 
-    # Each chunk's own contribution to the state at its end.
-    decay_to_end = torch.exp(log_decay_cum[..., -1:] - log_decay_cum)
-    chunk_states = torch.einsum("bclhn,bhcl,bclhp->bchpn", keys, decay_to_end, values)
-
-    # Carry the state across chunks.
-    chunk_decay = torch.exp(log_decay_cum[..., -1])  # (batch, heads, chunks)
-    if initial_state is None:
-        state = x.new_zeros(batch, heads, head_dim, state_size)
+    if use_triton:
+        decay_matrix = ssd_decay_matrix_triton(log_decay)
     else:
-        state = initial_state.float()
-    starts = []
-    for chunk in range(n_chunks):
-        starts.append(state)
-        state = state * chunk_decay[:, :, chunk, None, None] + chunk_states[:, chunk]
-    start_states = torch.stack(starts, dim=1)  # (batch, chunks, heads, head_dim, state)
+        decay_matrix = torch.exp(_segment_sum(log_decay))
 
-    y_off = torch.einsum("bclhn,bchpn,bhcl->bclhp", queries, start_states, torch.exp(log_decay_cum))
-    y = (y_diag + y_off).reshape(batch, n_chunks * chunk_size, heads, head_dim)
+    if use_half:
+        assert compute_dtype is not None
+        q_h = queries.to(compute_dtype)
+        k_h = keys.to(compute_dtype)
+        v_h = values.to(compute_dtype)
+        scores = (torch.matmul(q_h, k_h.transpose(-1, -2)).float() * decay_matrix).to(
+            compute_dtype
+        )
+        y_diag = torch.matmul(scores, v_h).float()
+        decay_to_end = torch.exp(log_decay_cum[..., -1:] - log_decay_cum)
+        v_decayed = (values * decay_to_end.unsqueeze(-1)).to(compute_dtype)
+        chunk_states = torch.matmul(v_decayed.transpose(-1, -2), k_h).float()
+    else:
+        scores = torch.matmul(queries, keys.transpose(-1, -2)) * decay_matrix
+        y_diag = torch.matmul(scores, values)
+        decay_to_end = torch.exp(log_decay_cum[..., -1:] - log_decay_cum)
+        chunk_states = torch.matmul((values * decay_to_end.unsqueeze(-1)).transpose(-1, -2), keys)
+
+    chunk_decay = torch.exp(log_decay_cum[..., -1])  # (batch, heads, n_chunks)
+    if use_triton:
+        start_states, state = ssd_chunk_state_scan_triton(chunk_states, chunk_decay, initial_state)
+    else:
+        if initial_state is None:
+            state = x.new_zeros(batch, heads, head_dim, state_size)
+        else:
+            state = initial_state.float()
+        starts = []
+        for chunk in range(n_chunks):
+            starts.append(state)
+            state = state * chunk_decay[:, :, chunk, None, None] + chunk_states[:, :, chunk]
+        start_states = torch.stack(starts, dim=2)  # (batch, heads, n_chunks, head_dim, state)
+
+    exp_g_cum = torch.exp(log_decay_cum)
+    if use_half:
+        assert compute_dtype is not None
+        q_dec = (queries * exp_g_cum.unsqueeze(-1)).to(compute_dtype)
+        y_off = torch.matmul(q_dec, start_states.to(compute_dtype).transpose(-1, -2)).float()
+    else:
+        y_off = torch.matmul(queries * exp_g_cum.unsqueeze(-1), start_states.transpose(-1, -2))
+
+    y = (
+        (y_diag + y_off)
+        .permute(0, 2, 3, 1, 4)
+        .reshape(batch, n_chunks * chunk_size, heads, head_dim)
+    )
     return y[:, :seq_len], state
 
 

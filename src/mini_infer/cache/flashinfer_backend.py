@@ -63,8 +63,11 @@ _decode_wrapper: Any = None
 # entry so tests that reset `_last_plan = None` clear all cached plans.
 _last_plan: tuple[Any, torch.Tensor, int, tuple[int, ...], tuple[Any, ...]] | None = None
 _last_plans: dict[int, tuple[Any, torch.Tensor, int, tuple[int, ...], tuple[Any, ...]]] = {}
-# Fixed-buffer wrappers of the captured steps, by (KV class, slots, rows, capacity).
-_graph_wrappers: dict[tuple[str, int, int, int], Any] = {}
+# Fixed-buffer wrappers of the captured steps, by (KV class, slots, rows, capacity, window).
+_graph_wrappers: dict[tuple[str, int, int, int, int | None], Any] = {}
+# Dedicated secondary workspaces per sliding-window size so full-attention and
+# sliding-window graph wrappers keep separate FlashInfer plan metadata.
+_window_workspaces: dict[int, torch.Tensor] = {}
 
 
 def _plan_slot(wrapper: Any) -> int:
@@ -116,25 +119,41 @@ def _wrapper_key(kv_quant: str | None) -> str:
     return kv_quant if kv_quant is not None else "default"
 
 
-def _graph_wrapper(device: torch.device, kv_quant: str | None, step: StaticStep) -> Any:
-    """Return the fixed-buffer FlashInfer wrapper for a captured static step.
+def _graph_wrapper_for_window(
+    device: torch.device,
+    kv_quant: str | None,
+    step: StaticStep,
+    window: int | None = None,
+) -> Any:
+    """Return the fixed-buffer FlashInfer wrapper for a captured static step and window.
 
     Pure decode graphs (`step.rows == step.slots`) use `backend="fa2"` so
     Hopper GPUs run Split-KV FA2 instead of non-split FA3 while supporting any
     GQA group ratio (including Qwen2.5 group size 7). Prefill graphs keep
-    `backend="auto"` for Hopper FA3 throughput.
+    `backend="auto"` for Hopper FA3 throughput. Full-attention wrappers share
+    `_workspace_buffer`. Sliding-window wrappers use a dedicated 64 MiB
+    workspace per distinct window size so mixed full/sliding models keep both
+    plans live across one graph replay.
     """
     global _workspace_buffer
     if _workspace_buffer is None:
         _workspace_buffer = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
     assert flashinfer is not None  # _FLASHINFER_AVAILABLE checked at call site
-    key = (_wrapper_key(kv_quant), step.slots, step.rows, step.capacity)
+    key = (_wrapper_key(kv_quant), step.slots, step.rows, step.capacity, window)
     wrapper = _graph_wrappers.get(key)
     if wrapper is None:
+        if window is None:
+            ws = _workspace_buffer
+        else:
+            win_ws = _window_workspaces.get(window)
+            if win_ws is None or win_ws.device != device:
+                win_ws = torch.empty(_SECONDARY_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+                _window_workspaces[window] = win_ws
+            ws = win_ws
         is_decode_graph = step.rows == step.slots
         backend = "fa2" if is_decode_graph else "auto"
         wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _workspace_buffer,
+            ws,
             kv_layout="NHD",
             backend=backend,
             use_cuda_graph=True,
@@ -145,6 +164,14 @@ def _graph_wrapper(device: torch.device, kv_quant: str | None, step: StaticStep)
         )
         _graph_wrappers[key] = wrapper
     return wrapper
+
+
+def _graph_wrapper(device: torch.device, kv_quant: str | None, step: StaticStep) -> Any:
+    """Return the default full-attention fixed-buffer FlashInfer wrapper."""
+    return _graph_wrapper_for_window(device, kv_quant, step, window=None)
+
+
+_DEFAULT_GRAPH_WRAPPER = _graph_wrapper
 
 
 def supports_flashinfer_backend(device: torch.device | str) -> bool:
@@ -259,8 +286,13 @@ def flashinfer_attention_forward(
     )
     step = cache.static_step
     if step is not None:
-        # A captured step runs on a wrapper with fixed buffers for its shape.
-        prefill_wrapper = _graph_wrapper(device, cache._pool.kv_quant, step)
+        # A captured step runs on a wrapper with fixed buffers for its shape and window.
+        if _graph_wrapper is _DEFAULT_GRAPH_WRAPPER:
+            prefill_wrapper = _graph_wrapper_for_window(
+                device, cache._pool.kv_quant, step, window=window
+            )
+        else:
+            prefill_wrapper = _graph_wrapper(device, cache._pool.kv_quant, step)
         decode_wrapper = None
     else:
         shape_key = (window, num_q_heads, num_kv_heads, head_dim)
@@ -382,6 +414,7 @@ def flashinfer_attention_forward(
         )
         if step is not None:
             step.plan_params = params
+            step.plan_params_by_window[window] = params
     if kv_cache_sf is not None:
         out: torch.Tensor = prefill_wrapper.run(
             q, kv_cache, k_scale=k_scale, v_scale=v_scale, kv_cache_sf=kv_cache_sf
@@ -393,41 +426,60 @@ def flashinfer_attention_forward(
     return out
 
 
-def plan_static_step(cache: PagedKVCache, device: torch.device) -> None:
-    """Plan the static step of `cache` before a graph replay.
+def flashinfer_paged_stream_forward(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache: PagedKVCache,
+    cu_seqlens_q: torch.Tensor,
+    softmax_scale: float,
+    window: int | None = None,
+) -> torch.Tensor:
+    """Run FlashInfer paged attention directly over named-stream K and V pool tensors."""
+    if not _FLASHINFER_AVAILABLE:
+        raise RuntimeError(
+            "flashinfer-python not installed; install via the [cuda] extra "
+            "or use a different attention_backend"
+        )
+    require_cuda_device(q.device, "FlashInfer paged stream attention")
 
-    The first run of a captured step is eager and records the attention
-    parameters on the step. A replay runs no Python, so this call makes the
-    plan that the captured `run()` reads. Before the first eager run there are
-    no parameters yet, and the run plans for itself.
+    device = q.device
+    num_q_heads = q.shape[1]
+    head_dim = q.shape[2]
+    num_kv_heads = k_cache.shape[2]
+    page_size = k_cache.shape[1]
 
-    The plan does not wait for the GPU. FlashInfer reads the boundaries on the
-    host, so they go in as the step's pinned host views, and it copies them
-    into its fixed buffers with `non_blocking=True`. The page indices go in as
-    the step's device buffer, because FlashInfer copies host indices with a
-    blocking copy. The copies are stream-ordered after the replay in flight,
-    and the step's `copy_done` event keeps the next `begin_static_step` from
-    rewriting the host views before they are read.
-
-    The plan runs in inference mode, like every plan inside a forward. The
-    wrapper and its buffers come to life inside such a forward, so they are
-    inference tensors, and a write into them outside inference mode raises.
-    """
-    step = cache.static_step
-    if step is None:
-        raise RuntimeError("plan_static_step needs a static step in progress")
-    if step.plan_params is None:
-        return
-    wrapper = _graph_wrapper(device, cache._pool.kv_quant, step)
-    num_q_heads, num_kv_heads, head_dim, page_size, q_dtype, kv_dtype, window, softmax_scale = (
-        step.plan_params
+    qo_indptr_list = tuple(cache.cu_seqlens_q_list(cu_seqlens_q))
+    is_decode = len(qo_indptr_list) > 1 and all(
+        qo_indptr_list[i + 1] - qo_indptr_list[i] == 1 for i in range(len(qo_indptr_list) - 1)
     )
-    with torch.inference_mode():
-        wrapper.plan(
-            step.host_qo_indptr,
-            step.host_indptr,
-            step.indices,
-            step.host_last_page_len,
+    shape_key = (window, num_q_heads, num_kv_heads, head_dim)
+    if _ensure_wrappers is _DEFAULT_ENSURE_WRAPPERS:
+        prefill_wrapper, _ = _ensure_wrappers_for_shape(
+            device, None, is_decode=is_decode, shape_key=shape_key
+        )
+    else:
+        prefill_wrapper, _ = _ensure_wrappers(device, None)
+
+    paged_kv_indptr, paged_kv_indices, paged_kv_last_page_len = cache.page_index(device)
+    params = (
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        q.dtype,
+        k_cache.dtype,
+        window,
+        softmax_scale,
+    )
+    serial = cache.layout_serial
+    if not _planned(prefill_wrapper, paged_kv_indptr, serial, qo_indptr_list, params):
+        qo_indptr = torch.tensor(qo_indptr_list, dtype=torch.int32)
+        prefill_wrapper.plan(
+            qo_indptr,
+            paged_kv_indptr,
+            paged_kv_indices,
+            paged_kv_last_page_len,
             num_q_heads,
             num_kv_heads,
             head_dim,
@@ -435,18 +487,73 @@ def plan_static_step(cache: PagedKVCache, device: torch.device) -> None:
             causal=True,
             pos_encoding_mode="NONE",
             sm_scale=softmax_scale,
-            q_data_type=q_dtype,
-            kv_data_type=kv_dtype,
+            q_data_type=q.dtype,
+            kv_data_type=k_cache.dtype,
             window_left=(window - 1) if window is not None else -1,
-            non_blocking=True,
         )
+        _record_plan(prefill_wrapper, paged_kv_indptr, serial, qo_indptr_list, params)
+    out: torch.Tensor = prefill_wrapper.run(q, (k_cache, v_cache))
+    return out
+
+
+def plan_static_step(cache: PagedKVCache, device: torch.device) -> None:
+    """Plan every attention window of the static step on `cache` before replay.
+
+    The first run of a captured step is eager and records the attention
+    parameters per window on the step. A replay runs no Python, so this call
+    plans each window's fixed-buffer wrapper before replay.
+    """
+    step = cache.static_step
+    if step is None:
+        raise RuntimeError("plan_static_step needs a static step in progress")
+    if step.plan_params_by_window:
+        all_params = tuple(step.plan_params_by_window.values())
+    elif step.plan_params is not None:
+        all_params = (step.plan_params,)
+    else:
+        return
+    with torch.inference_mode():
+        for params in all_params:
+            (
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                q_dtype,
+                kv_dtype,
+                window,
+                softmax_scale,
+            ) = params
+            if _graph_wrapper is _DEFAULT_GRAPH_WRAPPER:
+                wrapper = _graph_wrapper_for_window(
+                    device, cache._pool.kv_quant, step, window=window
+                )
+            else:
+                wrapper = _graph_wrapper(device, cache._pool.kv_quant, step)
+            wrapper.plan(
+                step.host_qo_indptr,
+                step.host_indptr,
+                step.indices,
+                step.host_last_page_len,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                causal=True,
+                pos_encoding_mode="NONE",
+                sm_scale=softmax_scale,
+                q_data_type=q_dtype,
+                kv_data_type=kv_dtype,
+                window_left=(window - 1) if window is not None else -1,
+                non_blocking=True,
+            )
+            _record_plan(
+                wrapper,
+                step.indptr,
+                cache.layout_serial,
+                tuple(step.cu_seqlens_q),
+                params,
+            )
     if step.copy_done is not None:
         step.copy_done = torch.cuda.Event()  # type: ignore[no-untyped-call]
         step.copy_done.record()
-    _record_plan(
-        wrapper,
-        step.indptr,
-        cache.layout_serial,
-        tuple(step.cu_seqlens_q),
-        step.plan_params,
-    )

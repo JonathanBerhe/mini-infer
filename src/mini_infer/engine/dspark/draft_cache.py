@@ -20,45 +20,68 @@ import torch
 
 
 class DSparkDraftCache:
-    """Per-layer `(keys, values)` accumulator for the DSpark drafter, batch size 1."""
+    """Per-layer `(keys, values)` accumulator for the DSpark drafter, batch size 1.
 
-    def __init__(self, num_layers: int) -> None:
+    Stores K and V in pre-allocated contiguous buffers per layer. Each `update`
+    writes the new slice in place and returns a prefix view up to the new length.
+    `truncate_to` moves the per-layer length cursor back with zero copies.
+    """
+
+    def __init__(self, num_layers: int, *, initial_capacity: int | None = None) -> None:
         self._keys: list[torch.Tensor | None] = [None] * num_layers
         self._values: list[torch.Tensor | None] = [None] * num_layers
+        self._lengths: list[int] = [0] * num_layers
+        self._initial_capacity = initial_capacity
+
+    def _default_capacity(self, device: torch.device, required: int) -> int:
+        if self._initial_capacity is not None:
+            return max(self._initial_capacity, required)
+        base = 2048 if device.type == "cuda" else 256
+        return max(base, required * 2)
 
     def update(
         self, layer_idx: int, new_keys: torch.Tensor, new_values: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Append `(new_keys, new_values)` (`(1, num_kv_heads, new_len, head_dim)`) and
-        return the full accumulated `(keys, values)` for this layer.
-
-        Mirrors HF `DynamicCache.update`: the cache stores the concatenation and
-        hands the caller the whole thing back, since attention needs to see the
-        full K/V history, not just what was just appended.
+        return the full accumulated `(keys, values)` view for this layer.
         """
-        cached_keys, cached_values = self._keys[layer_idx], self._values[layer_idx]
-        if cached_keys is None:
-            full_keys, full_values = new_keys, new_values
-        else:
-            assert cached_values is not None
-            full_keys = torch.cat([cached_keys, new_keys], dim=2)
-            full_values = torch.cat([cached_values, new_values], dim=2)
-        self._keys[layer_idx] = full_keys
-        self._values[layer_idx] = full_values
-        return full_keys, full_values
+        new_len = int(new_keys.shape[2])
+        cur = self._lengths[layer_idx]
+        end = cur + new_len
+        buf_k = self._keys[layer_idx]
+        buf_v = self._values[layer_idx]
+        if buf_k is None:
+            cap = self._default_capacity(new_keys.device, end)
+            shape = (new_keys.shape[0], new_keys.shape[1], cap, new_keys.shape[3])
+            buf_k = torch.empty(shape, dtype=new_keys.dtype, device=new_keys.device)
+            buf_v = torch.empty(shape, dtype=new_values.dtype, device=new_values.device)
+            self._keys[layer_idx] = buf_k
+            self._values[layer_idx] = buf_v
+        elif end > buf_k.shape[2]:
+            assert buf_v is not None
+            new_cap = max(buf_k.shape[2] * 2, end)
+            shape = (buf_k.shape[0], buf_k.shape[1], new_cap, buf_k.shape[3])
+            grown_k = torch.empty(shape, dtype=buf_k.dtype, device=buf_k.device)
+            grown_v = torch.empty(shape, dtype=buf_v.dtype, device=buf_v.device)
+            if cur > 0:
+                grown_k[:, :, :cur, :].copy_(buf_k[:, :, :cur, :])
+                grown_v[:, :, :cur, :].copy_(buf_v[:, :, :cur, :])
+            buf_k = grown_k
+            buf_v = grown_v
+            self._keys[layer_idx] = buf_k
+            self._values[layer_idx] = buf_v
+        assert buf_v is not None
+        buf_k[:, :, cur:end, :].copy_(new_keys)
+        buf_v[:, :, cur:end, :].copy_(new_values)
+        self._lengths[layer_idx] = end
+        return buf_k[:, :, :end, :], buf_v[:, :, :end, :]
 
     def get_seq_length(self) -> int:
         """Current cached length. Uniform across layers (every layer appends in lockstep)."""
-        first = self._keys[0]
-        return 0 if first is None else int(first.shape[2])
+        return self._lengths[0] if self._lengths else 0
 
     def truncate_to(self, new_seq_len: int) -> None:
-        """Roll every layer back to `new_seq_len` positions. Idempotent at the current length.
-
-        Matches `deepspec`'s `DynamicLayer.crop`: keeps the prefix `[:new_seq_len]`,
-        drops the rest. Unlike `PagedKVCache.truncate_to`, there is no published-
-        prefix-cache guard: the drafter's cache is never shared across requests.
-        """
+        """Roll every layer back to `new_seq_len` positions. Idempotent at the current length."""
         current = self.get_seq_length()
         if new_seq_len < 0:
             raise ValueError(f"new_seq_len={new_seq_len} must be non-negative")
@@ -69,10 +92,6 @@ class DSparkDraftCache:
             )
         if new_seq_len == current:
             return
-        for layer_idx, keys in enumerate(self._keys):
-            if keys is None:
-                continue
-            self._keys[layer_idx] = keys[..., :new_seq_len, :]
-            values = self._values[layer_idx]
-            assert values is not None
-            self._values[layer_idx] = values[..., :new_seq_len, :]
+        for layer_idx in range(len(self._lengths)):
+            if self._keys[layer_idx] is not None:
+                self._lengths[layer_idx] = new_seq_len

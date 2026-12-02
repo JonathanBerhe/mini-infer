@@ -388,7 +388,14 @@ class _NemotronMamba2Mixer(nn.Module):
             y, final_state = ssd_recurrent(x, dt, a, b, c, initial_state=initial)
         else:
             y, final_state = ssd_chunked(
-                x, dt, a, b, c, chunk_size=cfg.chunk_size, initial_state=initial
+                x,
+                dt,
+                a,
+                b,
+                c,
+                chunk_size=cfg.chunk_size,
+                initial_state=initial,
+                compute_dtype=hidden.dtype,
             )
         if layer_state is not None:
             layer_state.ssm.copy_(final_state)
@@ -689,12 +696,16 @@ class NemotronHForCausalLM(BaseCausalLM):
         state_cache: NemotronHStateCache | None,
         row_starts: torch.Tensor,
         kv_len: int | None = None,
+        *,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """`kv_len`: cache length after this span, for cached spans of 2+ tokens."""
         hidden = self.backbone.embeddings(input_ids)
         for layer_idx, block in enumerate(self.backbone.layers):
             layer_state = state_cache.layer(layer_idx) if state_cache is not None else None
             hidden = block(hidden, layer_state, row_starts, kv_len)
+        if last_token_only:
+            hidden = hidden[:, -1:, :]
         hidden = self.backbone.norm_f(hidden)
         logits: torch.Tensor = self.lm_head(hidden)
         return logits
@@ -740,11 +751,17 @@ class NemotronHForCausalLM(BaseCausalLM):
         )
 
     def forward_prefill_with_cache(
-        self, input_ids: torch.Tensor, *, state_cache: NemotronHStateCache
+        self,
+        input_ids: torch.Tensor,
+        *,
+        state_cache: NemotronHStateCache,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """Cache-aware prefill of `(B, T)`, continuing from `state_cache.start_pos`.
 
-        The caller advances `state_cache.start_pos` by `T` afterwards.
+        The caller advances `state_cache.start_pos` by `T` afterwards. When
+        `last_token_only` is True, only the final position passes through `norm_f`
+        and `lm_head`, returning `(B, 1, vocab)`.
         """
         self._check_cache(state_cache)
         batch, seq_len = input_ids.shape
@@ -754,7 +771,7 @@ class NemotronHForCausalLM(BaseCausalLM):
         )
         end = state_cache.start_pos + seq_len
         self._plan_attention(state_cache, [end] * batch, seq_len)
-        return self._run(input_ids, state_cache, row_starts, end)
+        return self._run(input_ids, state_cache, row_starts, end, last_token_only=last_token_only)
 
     def forward_decode_with_cache(
         self, input_id: torch.Tensor, *, start_pos: int, state_cache: NemotronHStateCache

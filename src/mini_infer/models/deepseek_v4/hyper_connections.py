@@ -270,10 +270,8 @@ class HyperConnections(nn.Module):
             eps=self.hc_eps,
         )
 
-        # Reduce hc_mult copies into one via `pre` weighted sum along the hc axis.
-        # `pre.unsqueeze(-1)` shape: (B, T, hc_mult, 1) broadcasts against
-        # `hc_state` shape (B, T, hc_mult, dim) → sum over the hc axis.
-        sublayer_input = torch.sum(pre.unsqueeze(-1) * hc_state, dim=2)
+        # Reduce hc_mult copies into one via batched matmul: `(B, T, 1, hc) @ (B, T, hc, dim)`.
+        sublayer_input = torch.matmul(pre.unsqueeze(-2), hc_state.float()).squeeze(-2)
         return sublayer_input.to(original_dtype), post, comb
 
     def hc_post(
@@ -285,37 +283,12 @@ class HyperConnections(nn.Module):
     ) -> torch.Tensor:
         """Expand `(B, T, dim)` sublayer output back to `(B, T, hc_mult, dim)`.
 
-        Args:
-            sublayer_output: `(B, T, dim)` — the attn/ffn output for the
-                reduced single-copy state.
-            residual: `(B, T, hc_mult, dim)` — the hc_state from BEFORE
-                this sublayer's `hc_pre` call.
-            post: `(B, T, hc_mult)` — per-copy weight for the sublayer
-                output (from `hc_pre`).
-            comb: `(B, T, hc_mult, hc_mult)` — Sinkhorn-normalized
-                combination matrix (from `hc_pre`).
-
-        Math (mirrors `Block.hc_post`):
-            out[h] = post[h] * sublayer_output + sum_k(comb[h, k] * residual[k])
-
-        Returns:
-            `(B, T, hc_mult, dim)` — the new hc_state passed to the next sublayer.
+        Computes `post[h] * sublayer_output + sum_i(comb[i, h] * residual[i])`
+        via batched matmul (`comb^T @ residual`), avoiding a 5D `(B, T, hc, hc, dim)`
+        broadcast intermediate.
         """
-        # post[h] * sublayer_output expands sublayer output into hc_mult copies.
-        # post.unsqueeze(-1): (B, T, hc_mult, 1)
-        # sublayer_output.unsqueeze(-2): (B, T, 1, dim)
-        # product: (B, T, hc_mult, dim)
-        scaled_sublayer = post.unsqueeze(-1) * sublayer_output.unsqueeze(-2)
-        # Mix residual's hc_mult copies into the output's hc_mult copies.
-        # The reference's convention: comb's COLUMN index labels the output
-        # copy, ROW index labels the residual copy being read. So
-        # `out[..., j, d] = sum_i(comb[..., i, j] * residual[..., i, d])`,
-        # which is `comb^T @ residual`.
-        # comb.unsqueeze(-1): (B, T, hc_mult, hc_mult, 1)  — last axis broadcasts to dim
-        # residual.unsqueeze(-2): (B, T, hc_mult, 1, dim)  — middle 1 broadcasts to hc_mult
-        # product:                (B, T, hc_mult, hc_mult, dim)
-        # sum over the FIRST hc_mult axis (the row index of comb / residual's own axis).
-        residual_mix = torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=-3)
+        scaled_sublayer = post.unsqueeze(-1) * sublayer_output.float().unsqueeze(-2)
+        residual_mix = torch.matmul(comb.transpose(-1, -2), residual.float())
         return (scaled_sublayer + residual_mix).type_as(sublayer_output)
 
 
@@ -377,5 +350,5 @@ class HCHeadReduction(nn.Module):
         rsqrt_factor = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + self.rms_norm_eps)
         mixes = linear(flat, self.fn) * rsqrt_factor  # (B, T, hc_mult)
         pre = torch.sigmoid(mixes * self.scale + self.base) + self.hc_eps
-        reduced = torch.sum(pre.unsqueeze(-1) * hc_state, dim=2)
+        reduced = torch.matmul(pre.unsqueeze(-2), hc_state.float()).squeeze(-2)
         return reduced.to(original_dtype)

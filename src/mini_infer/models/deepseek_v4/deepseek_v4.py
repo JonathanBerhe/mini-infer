@@ -984,6 +984,7 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
         input_ids: torch.Tensor,
         *,
         state_cache: StateCache,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """Cache-aware prefill: process the full prompt and populate `state_cache`.
 
@@ -1086,6 +1087,9 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                 compressed_position_embeddings=compressed_position_embeddings,
                 input_ids=input_ids if self.cfg.use_moe_ffn else None,
             )
+
+        if last_token_only:
+            hidden_states = hidden_states[:, -1:, :]
 
         if self.hc_head_reduction is not None:
             hidden_states = self.hc_head_reduction(hidden_states)

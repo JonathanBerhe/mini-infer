@@ -81,6 +81,7 @@ import torch
 from torch import nn
 from torch.nn import functional
 
+from mini_infer.device import is_blackwell_device, is_hopper_or_newer_device
 from mini_infer.models import register_model
 from mini_infer.models.base import BaseCausalLM, KVCacheDims
 from mini_infer.models.blocks.activations import GateUpActivation, situ_activation, swiglu
@@ -94,7 +95,11 @@ from mini_infer.models.blocks.kda import (
     kda_recurrent,
     l2norm,
 )
-from mini_infer.models.blocks.moe.grouped_experts import supports_grouped_experts
+from mini_infer.models.blocks.moe.grouped_experts import (
+    BlockFp4Weight,
+    grouped_expert_mlp,
+    supports_grouped_experts,
+)
 from mini_infer.models.blocks.moe.mixtral_moe import MixtralExpert, PackedSwigluExperts
 from mini_infer.models.blocks.rmsnorm import RMSNorm
 from mini_infer.models.blocks.swiglu import SwiGLU
@@ -108,7 +113,11 @@ from mini_infer.models.kimi_linear.state_cache import (
     KimiStateCache,
     KimiStateLayerSpec,
 )
-from mini_infer.quant.mxfp4 import dequantize_mxfp4_to_bf16
+from mini_infer.quant.mxfp4 import (
+    MXFP4_BLOCK_SIZE,
+    dequantize_mxfp4_to_bf16,
+    mx_scale_to_fp32,
+)
 
 # The reference builds `q_a_layernorm` / `kv_a_layernorm` as `KimiRMSNorm(rank)`
 # with the class default eps, NOT `config.rms_norm_eps` (1e-5 on both checkpoints).
@@ -714,13 +723,24 @@ class _KimiMlaAttention(nn.Module):
             seq_len, device=x.device
         ).view(1, seq_len, 1)
         valid = key_positions.view(1, 1, total_k) <= query_positions
+        use_absorbed = (
+            seq_len == 1 and self.absorbed_decode and self.kv_b_proj.weight.is_floating_point()
+        )
         if self.indexer is not None and total_k > self.indexer.index_topk:
             # With at most `index_topk` keys the indexer keeps every key, so
             # only a longer history needs the selection.
             assert q_lora is not None and index_hist is not None
-            valid = self.indexer.select(x, q_lora, index_hist, valid)
-
-        if seq_len == 1 and self.absorbed_decode and self.kv_b_proj.weight.is_floating_point():
+            if use_absorbed:
+                # Sparse decode gather: score and weight only the selected rows.
+                top_idx, valid = self.indexer.select_indices(x, q_lora, index_hist, valid)
+                kv_sel = kv_hist.gather(
+                    1, top_idx.squeeze(1).unsqueeze(-1).expand(-1, -1, kv_hist.shape[-1])
+                )
+                attn = self._attend_absorbed(queries, kv_sel, valid)
+            else:
+                valid = self.indexer.select(x, q_lora, index_hist, valid)
+                attn = self._attend_decompressed(queries, kv_hist, valid)
+        elif use_absorbed:
             attn = self._attend_absorbed(queries, kv_hist, valid)
         else:
             attn = self._attend_decompressed(queries, kv_hist, valid)
@@ -873,6 +893,7 @@ class _KimiMoe(nn.Module):
         assert cfg.num_experts is not None
         self.num_experts = cfg.num_experts
         activation = cfg.gate_up_activation()
+        self._activation = activation
         self.latent_size = cfg.routed_expert_hidden_size
         expert_width = self.latent_size if self.latent_size is not None else cfg.hidden_size
         self.experts = nn.ModuleList(
@@ -883,6 +904,9 @@ class _KimiMoe(nn.Module):
         )
         # Built on the first grouped forward, see `PackedSwigluExperts`.
         self._expert_pack: PackedSwigluExperts | None = None
+        # Packed MXFP4 weights on Hopper/Blackwell CUDA when K3 loads without dequantizing.
+        self._fp4_gate_up: BlockFp4Weight | None = None
+        self._fp4_down: BlockFp4Weight | None = None
         self.gate = _KimiMoeGate(cfg)
         self.shared_experts: SwiGLU | None = (
             SwiGLU(
@@ -901,12 +925,77 @@ class _KimiMoe(nn.Module):
                     self.latent_size, eps=cfg.rms_norm_eps, fused=True
                 )
 
+    def set_fp4_experts(
+        self,
+        w1_packed: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w3_packed: torch.Tensor,
+        w3_scale: torch.Tensor,
+        w2_packed: torch.Tensor,
+        w2_scale: torch.Tensor,
+        *,
+        device: torch.device,
+    ) -> None:
+        """Install stacked MXFP4 routed experts for grouped FP4/W4A8 execution.
+
+        Uses native W4A8 (`e8m0_scale`) on Blackwell and BF16-activation FP4
+        grouped matmul (`scale` in fp32) on Hopper. Releases the placeholder
+        BF16 expert weights to keep memory at 4 bits per weight.
+        """
+        gu_packed = torch.cat([w1_packed, w3_packed], dim=1).to(device=device).contiguous()
+        gu_e8m0 = torch.cat([w1_scale, w3_scale], dim=1).to(device=device).contiguous()
+        down_packed = w2_packed.to(device=device).contiguous()
+        down_e8m0 = w2_scale.to(device=device).contiguous()
+        if is_blackwell_device(device):
+            empty_scale = torch.empty(0, dtype=torch.float32, device=device)
+            self._fp4_gate_up = BlockFp4Weight(
+                gu_packed, empty_scale, block=MXFP4_BLOCK_SIZE, e8m0_scale=gu_e8m0
+            )
+            self._fp4_down = BlockFp4Weight(
+                down_packed, empty_scale, block=MXFP4_BLOCK_SIZE, e8m0_scale=down_e8m0
+            )
+        else:
+            self._fp4_gate_up = BlockFp4Weight(
+                gu_packed, mx_scale_to_fp32(gu_e8m0), block=MXFP4_BLOCK_SIZE
+            )
+            self._fp4_down = BlockFp4Weight(
+                down_packed, mx_scale_to_fp32(down_e8m0), block=MXFP4_BLOCK_SIZE
+            )
+        # Drop placeholder BF16 parameters so the GPU holds only packed FP4 bytes.
+        empty_param = torch.empty(0, dtype=torch.bfloat16, device=device)
+        for expert in self.experts:
+            assert isinstance(expert, MixtralExpert)
+            expert.w1.weight = nn.Parameter(empty_param, requires_grad=False)
+            expert.w2.weight = nn.Parameter(empty_param, requires_grad=False)
+            expert.w3.weight = nn.Parameter(empty_param, requires_grad=False)
+
+    def _fp4_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self._activation(gate, up)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         input_shape = x.shape
         flat = x.view(-1, x.shape[-1])
         topk_indices, topk_weights = self.gate(flat)
         routed_in = self.routed_expert_down_proj(flat) if self.latent_size is not None else flat
-        if supports_grouped_experts(routed_in.device, routed_in.dtype):
+        if (
+            self._fp4_gate_up is not None
+            and self._fp4_down is not None
+            and supports_grouped_experts(routed_in.device)
+        ):
+            routed = grouped_expert_mlp(
+                routed_in,
+                topk_indices,
+                topk_weights,
+                self._fp4_gate_up,
+                self._fp4_down,
+                self._fp4_activation,
+                num_experts=self.num_experts,
+                expert_start=0,
+                accumulate_dtype=torch.float32,
+                out_dtype=torch.float32,
+            )
+        elif supports_grouped_experts(routed_in.device, routed_in.dtype):
             self._expert_pack = PackedSwigluExperts.current(self._expert_pack, self.experts)
             routed = self._expert_pack.run(
                 routed_in,
@@ -1106,6 +1195,8 @@ class KimiLinearForCausalLM(BaseCausalLM):
         input_ids: torch.Tensor,
         state_cache: KimiStateCache | None,
         row_starts: torch.Tensor,
+        *,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         hidden = self.model.embed_tokens(input_ids)
         block_residual: torch.Tensor | None = None
@@ -1114,6 +1205,10 @@ class KimiLinearForCausalLM(BaseCausalLM):
         for layer_idx, layer_module in enumerate(self.model.layers):
             layer_state = state_cache.layer(layer_idx) if state_cache is not None else None
             hidden, block_residual = layer_module(hidden, layer_state, row_starts, block_residual)
+        if last_token_only:
+            hidden = hidden[:, -1:, :]
+            if block_residual is not None:
+                block_residual = block_residual[:, -1:, :, :]
         if block_residual is not None:
             hidden = attn_res_mix(
                 hidden,
@@ -1179,20 +1274,19 @@ class KimiLinearForCausalLM(BaseCausalLM):
         input_ids: torch.Tensor,
         *,
         state_cache: KimiStateCache,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
-        """Cache-aware prefill of `(B, T)`, CONTINUING from `state_cache.start_pos`.
+        """Cache-aware prefill of `(B, T)`, continuing from `state_cache.start_pos`.
 
-        At `start_pos == 0` this is a fresh prefill; at `start_pos > 0` it is
-        a chunked-prefill continuation (the KDA state and conv tails carry
-        the left context, the MLA buffers append at the offset). The caller
-        advances `state_cache.start_pos` by `T` afterwards.
+        When `last_token_only` is True, only the final token runs through the
+        output norm and `lm_head`, returning `(B, 1, vocab)`.
         """
         self._check_cache(state_cache)
         batch = input_ids.shape[0]
         row_starts = torch.full(
             (batch,), state_cache.start_pos, dtype=torch.long, device=input_ids.device
         )
-        return self._run(input_ids, state_cache, row_starts)
+        return self._run(input_ids, state_cache, row_starts, last_token_only=last_token_only)
 
     def forward_decode_with_cache(
         self,
@@ -1305,13 +1399,18 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 f"got {type(model).__name__}"
             )
         _require_single_rank()
+        device = next(model.parameters()).device
+        keep_fp4 = model.cfg.mxfp4_weights and is_hopper_or_newer_device(device)
+        staged: dict[int, dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]] = {}
         remapped = _remap_kimi_state(
             hf_state_dict,
             mxfp4_weights=model.cfg.mxfp4_weights,
             kda_num_heads=model.cfg.kda_num_heads,
+            fp4_sink=staged if keep_fp4 else None,
         )
+        fp4_consumed = _install_ready_fp4_layers(model, staged, device) if keep_fp4 else set()
         missing, unexpected = model.load_state_dict(remapped, strict=False)
-        missing_set = set(missing) - model.expected_missing_state_keys()
+        missing_set = set(missing) - model.expected_missing_state_keys() - fp4_consumed
         if missing_set or unexpected:
             raise ValueError(
                 f"weight load mismatch for {type(model).__name__}: "
@@ -1320,14 +1419,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
 
     @staticmethod
     def load_weights_streaming(model: BaseCausalLM, name_or_path: str) -> None:
-        """Copy a safetensors checkpoint into `model` one shard at a time.
-
-        Same key handling and coverage check as `load_weights`. Each shard is
-        read on the host, copied into the existing parameters (which keep
-        their device and dtype), and released before the next shard loads.
-        An MXFP4 `weight_packed` / `weight_scale` pair must be in one shard,
-        as in the released K3 checkpoint. A split pair fails the remap.
-        """
+        """Copy a safetensors checkpoint into `model` one shard at a time."""
         if not isinstance(model, KimiLinearForCausalLM):
             raise TypeError(
                 f"KimiLinearForCausalLM.load_weights_streaming expects a KimiLinearForCausalLM, "
@@ -1336,7 +1428,11 @@ class KimiLinearForCausalLM(BaseCausalLM):
         _require_single_rank()
         from mini_infer.models.loader import iter_safetensors_shards
 
-        dtype = next(model.parameters()).dtype
+        first_param = next(model.parameters())
+        dtype = first_param.dtype
+        device = first_param.device
+        keep_fp4 = model.cfg.mxfp4_weights and is_hopper_or_newer_device(device)
+        staged: dict[int, dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]] = {}
         model_keys = set(model.state_dict().keys())
         consumed: set[str] = set()
         for shard in iter_safetensors_shards(name_or_path, device="cpu", dtype=dtype):
@@ -1344,10 +1440,11 @@ class KimiLinearForCausalLM(BaseCausalLM):
                 type(model).text_checkpoint_tensors(shard),
                 mxfp4_weights=model.cfg.mxfp4_weights,
                 kda_num_heads=model.cfg.kda_num_heads,
+                fp4_sink=staged if keep_fp4 else None,
             )
-            # Drop this loop's references before the next shard loads, or two
-            # shards are alive at once.
             del shard
+            if keep_fp4 and staged:
+                consumed |= _install_ready_fp4_layers(model, staged, device)
             if remapped:
                 missing, unexpected = model.load_state_dict(remapped, strict=False)
                 if unexpected:
@@ -1357,11 +1454,48 @@ class KimiLinearForCausalLM(BaseCausalLM):
                     )
                 consumed |= model_keys - set(missing)
             del remapped
+        if keep_fp4 and staged:
+            consumed |= _install_ready_fp4_layers(model, staged, device)
         leftover = model_keys - consumed - model.expected_missing_state_keys()
         if leftover:
             raise ValueError(
                 f"weight load mismatch for {type(model).__name__}: missing={sorted(leftover)}"
             )
+
+
+_MXFP4_EXPERT_RE = re.compile(
+    r"^model\.layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.(w1|w2|w3)$"
+)
+
+
+def _install_ready_fp4_layers(
+    model: KimiLinearForCausalLM,
+    staged: dict[int, dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]],
+    device: torch.device,
+) -> set[str]:
+    """Pack any layer whose MXFP4 routed experts are all staged into `BlockFp4Weight`."""
+    num_experts = model.cfg.num_experts or 0
+    consumed: set[str] = set()
+    for layer_idx in list(staged.keys()):
+        entries = staged[layer_idx]
+        if len(entries) < num_experts * 3:
+            continue
+        layer = model.model.layers[layer_idx]
+        moe = getattr(layer, "block_sparse_moe", None)
+        if not isinstance(moe, _KimiMoe):
+            continue
+        w1_p = torch.stack([entries[(e, "w1")][0] for e in range(num_experts)], dim=0)
+        w1_s = torch.stack([entries[(e, "w1")][1] for e in range(num_experts)], dim=0)
+        w3_p = torch.stack([entries[(e, "w3")][0] for e in range(num_experts)], dim=0)
+        w3_s = torch.stack([entries[(e, "w3")][1] for e in range(num_experts)], dim=0)
+        w2_p = torch.stack([entries[(e, "w2")][0] for e in range(num_experts)], dim=0)
+        w2_s = torch.stack([entries[(e, "w2")][1] for e in range(num_experts)], dim=0)
+        moe.set_fp4_experts(w1_p, w1_s, w3_p, w3_s, w2_p, w2_s, device=device)
+        for e in range(num_experts):
+            for proj in ("w1", "w2", "w3"):
+                consumed.add(f"model.layers.{layer_idx}.block_sparse_moe.experts.{e}.{proj}.weight")
+        del staged[layer_idx]
+    return consumed
 
 
 def _require_single_rank() -> None:
@@ -1376,21 +1510,13 @@ def _require_single_rank() -> None:
 
 
 def _remap_kimi_state(
-    hf_state_dict: dict[str, torch.Tensor], *, mxfp4_weights: bool, kda_num_heads: int
+    hf_state_dict: dict[str, torch.Tensor],
+    *,
+    mxfp4_weights: bool,
+    kda_num_heads: int,
+    fp4_sink: dict[int, dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """HF tensors -> our module keys.
-
-    The module tree deliberately mirrors the reference names, so almost
-    everything copies straight through. Four exceptions: the KDA conv
-    weights lose HF's Conv1d singleton dim, `o_norm.weight` maps to our flat
-    `o_norm_weight` parameter, `A_log` becomes `(H,)` (see `_flat_a_log`),
-    and, when the config declares
-    `mxfp4-pack-quantized` (`mxfp4_weights`), every `weight_packed` /
-    `weight_scale` pair (K3's routed experts) becomes its dequantized BF16
-    `weight`. A packed tensor without its scale, or the reverse, is a
-    corrupt shard and fails loudly. Without the declaration the pair keys
-    pass through and fail the load as unexpected keys.
-    """
+    """Translate HF checkpoint keys to our module keys."""
     remapped: dict[str, torch.Tensor] = {}
     packed: dict[str, torch.Tensor] = {}
     scales: dict[str, torch.Tensor] = {}
@@ -1422,9 +1548,25 @@ def _remap_kimi_state(
             f"{len(no_packed)} weight_scale without a weight_packed {no_packed[:5]}"
         )
     for module_name, packed_weight in packed.items():
-        remapped[f"{module_name}.weight"] = dequantize_mxfp4_to_bf16(
-            packed_weight, scales[module_name]
-        )
+        scale_t = scales[module_name]
+        if fp4_sink is not None:
+            match = _MXFP4_EXPERT_RE.match(module_name)
+            if match is not None:
+                # Validate E8M0 scale bytes (rejects corrupt NaN byte 255).
+                raw_scale = scale_t.view(torch.uint8)
+                if not raw_scale.is_meta and bool((raw_scale == 255).any()):
+                    raise ValueError(
+                        "MXFP4 scale holds the E8M0 NaN encoding (byte 255); the shard is corrupt"
+                    )
+                layer_idx = int(match.group(1))
+                expert_idx = int(match.group(2))
+                proj = match.group(3)
+                fp4_sink.setdefault(layer_idx, {})[(expert_idx, proj)] = (
+                    packed_weight.view(torch.uint8),
+                    raw_scale,
+                )
+                continue
+        remapped[f"{module_name}.weight"] = dequantize_mxfp4_to_bf16(packed_weight, scale_t)
     return remapped
 
 

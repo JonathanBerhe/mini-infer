@@ -43,7 +43,9 @@ from mini_infer.engine.dspark.draft_cache import DSparkDraftCache
 from mini_infer.engine.dspark.drafter import Qwen3DSparkDrafter
 from mini_infer.engine.dspark.proposal import confident_prefix_length
 from mini_infer.engine.dspark.spec import DSparkStats, propose_block, verify_block
+from mini_infer.engine.dspark.verify_graph import DSparkTargetVerifyGraph
 from mini_infer.engine.model_runner import ModelRunner
+from mini_infer.engine.paged_decode_graph import paged_decode_graph_blocker
 
 __all__ = ["DSparkSpeculativeRunner", "DSparkStats"]
 
@@ -71,6 +73,7 @@ class DSparkSpeculativeRunner:
         *,
         confidence_threshold: float = 0.0,
         temperature: float = 0.0,
+        cuda_graph: bool = True,
     ) -> None:
         if temperature < 0.0:
             raise ValueError(f"temperature must be non-negative, got {temperature}")
@@ -88,6 +91,23 @@ class DSparkSpeculativeRunner:
         self.block_size = drafter.cfg.block_size
         self._tap_layers = frozenset(drafter.cfg.target_layer_ids)
         self._ordered_taps = list(drafter.cfg.target_layer_ids)
+        self._verify_graph: DSparkTargetVerifyGraph | None = None
+        if (
+            cuda_graph
+            and hasattr(target, "_model")
+            and hasattr(target, "device")
+            and paged_decode_graph_blocker(target.block_pool, target.device, "dspark verify graph")
+            is None
+        ):
+            pre_capture = (self.block_size + 1,) if target.block_pool.kv_quant is None else ()
+            self._verify_graph = DSparkTargetVerifyGraph(
+                target._model,
+                target.block_pool,
+                target.device,
+                self._tap_layers,
+                self._ordered_taps,
+                pre_capture_rows=pre_capture,
+            )
 
     def _context_from(self, sink: dict[int, torch.Tensor]) -> torch.Tensor:
         """Concatenate the tapped layers in config order.
@@ -157,15 +177,21 @@ class DSparkSpeculativeRunner:
                 # empty proposal this still runs, on the anchor alone, which
                 # degenerates to ordinary autoregressive decoding for the round.
                 verify_inputs = [anchor, *offered]
-                verify_sink: dict[int, torch.Tensor] = {}
-                verify_logits = self.target.forward_step_packed(
-                    target_cache,
-                    verify_inputs,
-                    [0, len(verify_inputs)],
-                    [start],
-                    tap_layers=self._tap_layers,
-                    hidden_state_sink=verify_sink,
-                )
+                verify_context: torch.Tensor | None = None
+                if self._verify_graph is not None:
+                    verify_logits, verify_context = self._verify_graph.replay(
+                        target_cache, verify_inputs, start
+                    )
+                else:
+                    verify_sink: dict[int, torch.Tensor] = {}
+                    verify_logits = self.target.forward_step_packed(
+                        target_cache,
+                        verify_inputs,
+                        [0, len(verify_inputs)],
+                        [start],
+                        tap_layers=self._tap_layers,
+                        hidden_state_sink=verify_sink,
+                    )
                 stats.n_target_forwards += 1
 
                 accepted, bonus = self._verify(
@@ -207,9 +233,10 @@ class DSparkSpeculativeRunner:
                 # Next round's context is the target's hidden states for the
                 # committed window only: positions 0..accepted of this verify
                 # forward, which are the anchor plus the accepted tokens.
-                # `deepspec`'s `_update` reassigns rather than appending.
-                verify_context = self._context_from(verify_sink)
-                context = verify_context[:, : accepted + 1, :]
+                if verify_context is not None:
+                    context = verify_context[:, : accepted + 1, :].clone()
+                else:
+                    context = self._context_from(verify_sink)[:, : accepted + 1, :]
 
                 anchor = bonus
                 start = new_start

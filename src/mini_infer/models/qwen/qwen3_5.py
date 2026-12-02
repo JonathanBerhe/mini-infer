@@ -883,6 +883,8 @@ class Qwen35ForConditionalGeneration(BaseCausalLM):
         row_starts: torch.Tensor,
         kv_len: int | None = None,
         host_starts: list[int] | None = None,
+        *,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """`kv_len`: cache length after this span, for cached spans of 2+ tokens.
 
@@ -905,6 +907,8 @@ class Qwen35ForConditionalGeneration(BaseCausalLM):
                 positions=positions,
                 position_embeddings=position_embeddings,
             )
+        if last_token_only:
+            hidden = hidden[:, -1:, :]
         hidden = self.model.norm(hidden)
         logits: torch.Tensor = self.lm_head(hidden)
         return logits
@@ -964,6 +968,7 @@ class Qwen35ForConditionalGeneration(BaseCausalLM):
         input_ids: torch.Tensor,
         *,
         state_cache: Qwen35StateCache,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """Cache-aware prefill of `(B, T)`, CONTINUING from `state_cache.start_pos`.
 
@@ -971,6 +976,8 @@ class Qwen35ForConditionalGeneration(BaseCausalLM):
         a chunked-prefill continuation, where the recurrent state and conv
         tails carry the left context and the attention buffers append at the
         offset. The caller advances `state_cache.start_pos` by `T` afterwards.
+        When `last_token_only` is True, only the final position passes through
+        `norm` and `lm_head`, returning `(B, 1, vocab)`.
         """
         self._check_cache(state_cache)
         batch, seq_len = input_ids.shape
@@ -986,6 +993,7 @@ class Qwen35ForConditionalGeneration(BaseCausalLM):
             row_starts,
             end,
             [state_cache.start_pos] * batch,
+            last_token_only=last_token_only,
         )
 
     def forward_decode_with_cache(
