@@ -96,8 +96,13 @@ def load_model(name: str, *, dtype: torch.dtype, device: str) -> BaseCausalLM:
     model_cls = REGISTRY.lookup(arch)
     config_cls = model_cls.Config
     cfg = config_cls.from_hf(hf_config)  # type: ignore[attr-defined]
+    from mini_infer.distributed.group import get_world_size
+
     model = model_cls(cfg).to(device=device, dtype=dtype)
-    state_dict = load_safetensors_state_dict(name, device=device, dtype=dtype)
+    # Under tensor parallelism (world_size > 1), load the unsharded checkpoint
+    # on CPU so each rank slices only its own shard into device HBM.
+    load_device = "cpu" if get_world_size() > 1 else device
+    state_dict = load_safetensors_state_dict(name, device=load_device, dtype=dtype)
     model_cls.load_weights(model, state_dict)
     model.eval()
     return model

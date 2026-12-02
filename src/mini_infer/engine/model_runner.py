@@ -9,7 +9,8 @@ from mini_infer.cache.block_pool import BlockPool
 from mini_infer.cache.packed_attention import effective_attention_backend
 from mini_infer.cache.paged_kv_cache import PagedKVCache
 from mini_infer.cache.prefix_cache import PrefixCache
-from mini_infer.device import is_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device, tpu_is_available
+from mini_infer.distributed.group import get_world_size
 from mini_infer.engine.device_tokens import DeviceTokens
 from mini_infer.engine.paged_decode_graph import DEFAULT_BUCKETS, PagedDecodeGraph
 from mini_infer.engine.paged_prefill_graph import (
@@ -18,6 +19,11 @@ from mini_infer.engine.paged_prefill_graph import (
     PagedPrefillGraph,
 )
 from mini_infer.engine.tokenizer import Tokenizer
+from mini_infer.engine.tpu_compiled_decode import (
+    DEFAULT_TPU_BATCH_BUCKETS,
+    DEFAULT_TPU_PAGE_BUCKETS,
+    TpuCompiledDecode,
+)
 from mini_infer.models import load_model
 from mini_infer.models.base import BaseCausalLM
 from mini_infer.quant import quantize_model_to_int8
@@ -40,6 +46,8 @@ def _resolve_device(device: str) -> str:
         return "mps"
     if torch.cuda.is_available():
         return "cuda"
+    if tpu_is_available():
+        return "tpu"
     return "cpu"
 
 
@@ -47,7 +55,7 @@ def _dtype_for(device: str) -> torch.dtype:
     """fp16 on MPS (M1 has fp16 in hardware; bf16 is software-emulated and crashes on M1)."""
     if device == "mps":
         return torch.float16
-    if device == "cuda":
+    if is_cuda_device(device) or is_tpu_device(device):
         return torch.bfloat16
     return torch.float32
 
@@ -80,6 +88,8 @@ class ModelRunner:
         self._decode_graph: PagedDecodeGraph | None = None
         # Set by `enable_prefill_graph`: other packed steps that fit a bucket replay one.
         self._prefill_graph: PagedPrefillGraph | None = None
+        # Set by `enable_tpu_compiled_decode`: TPU decode steps replay a static compiled bucket.
+        self._tpu_compiled_decode: TpuCompiledDecode | None = None
 
     @classmethod
     def from_pretrained(
@@ -97,6 +107,7 @@ class ModelRunner:
         attention_backend: str = "flash_attn",
         cuda_graph: bool = False,
         prefill_graph: bool = False,
+        tpu_compile: bool = False,
     ) -> "ModelRunner":
         """Load a model and build its block pool.
 
@@ -151,19 +162,36 @@ class ModelRunner:
                 effective_backend,
             )
         prefix_cache_obj = PrefixCache(block_size=block_size) if prefix_cache else None
+        kv_layout = "heads_first" if effective_backend == "tpu_pallas" else "nhd"
+        world_size = get_world_size()
+        if world_size > 1 and dims.num_kv_heads > 1:
+            if dims.num_kv_heads % world_size != 0:
+                raise ValueError(
+                    f"num_kv_heads={dims.num_kv_heads} is not divisible by world_size={world_size}"
+                )
+            local_kv_heads = dims.num_kv_heads // world_size
+        else:
+            local_kv_heads = dims.num_kv_heads
+        raw_layer_kv_shape = model.per_layer_kv_shape()
+        layer_kv_shape = (
+            [(h // world_size if world_size > 1 and h > 1 else h, d) for h, d in raw_layer_kv_shape]
+            if raw_layer_kv_shape is not None
+            else None
+        )
         block_pool = BlockPool(
             num_blocks=num_blocks,
             block_size=block_size,
             num_layers=dims.num_layers,
-            num_kv_heads=dims.num_kv_heads,
+            num_kv_heads=local_kv_heads,
             head_dim=dims.head_dim,
             dtype=actual_dtype,
             device=resolved,
             prefix_cache=prefix_cache_obj,
             kv_quant=kv_quant,
             attention_backend=attention_backend,
+            kv_layout=kv_layout,
             layer_attention=model.per_layer_attention(),
-            layer_kv_shape=model.per_layer_kv_shape(),
+            layer_kv_shape=layer_kv_shape,
             layer_streams=model.per_layer_streams(),
         )
 
@@ -172,6 +200,8 @@ class ModelRunner:
             runner.enable_decode_graph()
         if prefill_graph:
             runner.enable_prefill_graph()
+        if tpu_compile:
+            runner.enable_tpu_compiled_decode()
         return runner
 
     @property
@@ -220,6 +250,28 @@ class ModelRunner:
             self.device,
             buckets=buckets,
             max_requests=max_requests,
+        )
+
+    @property
+    def tpu_compiled_decode(self) -> TpuCompiledDecode | None:
+        """The static-shape TPU compiled decode runner, once `enable_tpu_compiled_decode` ran."""
+        return self._tpu_compiled_decode
+
+    def enable_tpu_compiled_decode(
+        self,
+        batch_buckets: tuple[int, ...] = DEFAULT_TPU_BATCH_BUCKETS,
+        page_buckets: tuple[int, ...] = DEFAULT_TPU_PAGE_BUCKETS,
+        *,
+        fullgraph: bool = False,
+    ) -> None:
+        """Enable bucketed `torch.compile(backend="tpu")` for decode-only steps on TPU."""
+        self._tpu_compiled_decode = TpuCompiledDecode(
+            self._model,
+            self._block_pool,
+            self.device,
+            batch_buckets=batch_buckets,
+            page_buckets=page_buckets,
+            fullgraph=fullgraph,
         )
 
     @property
@@ -338,6 +390,14 @@ class ModelRunner:
             # One new token per request: the captured step of this batch size.
             # Every row is a last row, so the logits fit both forms of the result.
             return graph.replay(cache, packed_input_ids, position_offsets)
+        tpu_decode = self._tpu_compiled_decode
+        if (
+            tpu_decode is not None
+            and tap_layers is None
+            and tpu_decode.accepts(cu_seqlens_q, cache)
+        ):
+            # One new token per request on TPU: static-shape compiled bucket.
+            return tpu_decode.replay(cache, packed_input_ids, position_offsets)
         prefill = self._prefill_graph
         if (
             prefill is not None

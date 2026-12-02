@@ -13,7 +13,7 @@ mini-infer has these features:
 * A paged KV cache (the attention memory, stored in fixed-size blocks), with prefix caching and chunked prefill.
 * An HTTP server that is compatible with the OpenAI Completions API, with SSE streaming.
 * INT8 weight quantization, and KV-cache quantization in FP8, NVFP4, and TurboQuant (3-bit and 4-bit).
-* Tensor parallelism across GPUs, and separate workers for prefill and decode.
+* Tensor parallelism across GPUs and Google TPUs, and separate workers for prefill and decode.
 * Speculative decoding with a draft model, and DSpark (a drafter that proposes a block of tokens at a time). DSpark also works with many requests in flight.
 * Custom kernels for NVIDIA GPUs (Triton), Google TPUs (Pallas), and AWS Trainium (NKI). Other devices use a PyTorch reference path.
 
@@ -45,6 +45,18 @@ Each cell shows H100 / B200. The [report](docs/benchmarks/2026-11-05-model-metri
 
 Not measured, because they need more GPUs than this setup or a streaming multi-GPU loader: Kimi K3 and K3.1 Pro (2.8T), Inkling (975B), GLM-5.2 and GLM-5.3 (753B), MiniMax-M3 (428B), DeepSeek-V4-Pro, DeepSeek-V3 and Kimi-K2. The report lists the reason for each.
 
+### Google Cloud TPU
+
+The runs below used native TorchTPU (`torch_tpu`), Pallas paged attention (`tpu_pallas`), static shape buckets (`torch.compile(backend="tpu")`), and async `DeviceTokens` on Spot Google Cloud TPUs with bf16 weights. Full tables, page-size sweeps, and XProf traces are in [docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md](docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md).
+
+| Model | Hardware | Context | Batch 1 (tok/s) | Batch 16 (tok/s) | Batch 32 (tok/s) |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B | 1x TPU v5e (`v5litepod-1`, `bs=16`) | Short | 393.7 | 5,169.2 | 7,338.7 |
+| Qwen2.5-0.5B | 1x TPU v6e (`v6e-1`, `bs=128`) | 1,024 / 2,048 | 168.1 / 166.7 | 1,554.2 / 1,137.2 | 2,351.2 / 1,427.7 |
+| Qwen2.5-7B | 4x TPU v5e (`v5litepod-4`, `TP=4`, `bs=16`) | Short | 180.2 | 2,602.6 | 4,620.0 |
+| Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | Short | 145.5 | 3,003.5 | 5,928.2 |
+| Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | 1,024 / 2,048 | 145.5 / 144.5 | 2,935.8 / 2,305.1 | 4,423.5 / 3,017.9 |
+
 ## Quickstart
 
 You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
@@ -71,7 +83,7 @@ In a second shell, send a request to the server:
 curl -N http://localhost:8000/v1/completions -H 'Content-Type: application/json' -d '{"model":"qwen","prompt":"The capital of France is","max_tokens":8,"stream":true}'
 ```
 
-The engine selects the device automatically: CUDA, then MPS, then CPU.
+The engine selects the device automatically: CUDA, then TPU, then MPS, then CPU.
 
 ## Supported models
 
@@ -135,6 +147,7 @@ finally:
 | `kv_quant` | `attention_backend` | KV size vs bf16 | Hardware |
 |---|---|---|---|
 | `None` (default) | `flash_attn` or `flashinfer` | 100% | All CUDA GPUs |
+| `None` | `tpu_pallas` (`heads_first`) | 100% | Google TPU v5e, v6e |
 | `turbo4` | `flash_attn` | 38% | A10, A100 |
 | `turbo3` | `flash_attn` | 26% | A10, A100 |
 | `fp8` | `flashinfer` | 50% | H100, H200 |

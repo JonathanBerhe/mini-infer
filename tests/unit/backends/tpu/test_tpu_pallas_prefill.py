@@ -181,3 +181,49 @@ def test_dispatch_routes_rank4_to_prefill():
         )
     )
     np.testing.assert_allclose(routed, direct, rtol=1e-6, atol=1e-6)
+
+
+def test_prefill_multi_q_block_gqa_and_causal_skipping():
+    # q_per_kv=7 chooses bq=64, so q_len=150 exercises 3 query blocks with
+    # tail padding (150 -> 192), ragged prefix lengths, and causal page skips.
+    got, ref = _run_prefill(
+        _make_prefill(
+            num_seqs=2,
+            q_len=150,
+            num_heads=14,
+            num_kv_heads=2,
+            head_dim=16,
+            page_size=16,
+            max_pages=16,
+            seed=11,
+        )
+    )
+    assert _cosine(got, ref) > 0.9999
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_prefill_multi_q_block_causal_masks_future_block():
+    # Perturbing the final token in block 1 must not leak into block 0.
+    q, k_pages, v_pages, block_tables, lengths = _make_prefill(
+        num_seqs=1,
+        q_len=140,
+        num_heads=14,
+        num_kv_heads=2,
+        head_dim=16,
+        page_size=16,
+        max_pages=12,
+        seed=12,
+    )
+    lengths[0] = 140
+    base, _ = _run_prefill((q, k_pages, v_pages, block_tables, lengths))
+
+    pos = 139
+    page_size = v_pages.shape[2]
+    phys = int(block_tables[0, pos // page_size])
+    offset = pos % page_size
+    v_perturbed = v_pages.copy()
+    v_perturbed[:, phys, offset, :] += 1000.0
+    perturbed, _ = _run_prefill((q, k_pages, v_perturbed, block_tables, lengths))
+
+    np.testing.assert_allclose(perturbed[0, :139], base[0, :139], rtol=1e-5, atol=1e-5)
+    assert not np.allclose(perturbed[0, 139], base[0, 139])
