@@ -260,6 +260,60 @@ class MLAAttention(nn.Module):
         )
         past_key_values.append_stream_packed(k_rope_packed, cu_seqlens_q, self.layer_idx, "k_rope")
 
+        # --- TorchTPU absorbed Pallas MLA decode fast path ---
+        # Avoids materializing and decompressing the full KV history on decode.
+        from mini_infer.backends.tpu.torchtpu_ops import (
+            supports_torchtpu_pallas_ops,
+            tpu_pallas_mla_decode_forward,
+        )
+        from mini_infer.device import is_tpu_device
+
+        if (
+            dsa_topk is None
+            and self.indexer is None
+            and is_tpu_device(hidden_states.device)
+            and past_key_values._pool.kv_layout == "heads_first"
+            and supports_torchtpu_pallas_ops(hidden_states.device)
+        ):
+            static_step = past_key_values.static_step
+            is_static_decode = (
+                static_step is not None
+                and static_step.block_tables is not None
+                and static_step.seq_lens is not None
+                and static_step.rows == static_step.slots
+            )
+            is_eager_decode = False
+            if not is_static_decode:
+                cu_q_list = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
+                is_eager_decode = len(cu_q_list) > 1 and all(
+                    cu_q_list[i + 1] - cu_q_list[i] == 1 for i in range(len(cu_q_list) - 1)
+                )
+            if is_static_decode or is_eager_decode:
+                q_nope_packed = q_nope.transpose(1, 2).reshape(
+                    total_q, self.num_heads_local, self.qk_nope_head_dim
+                )
+                q_pe_packed = q_pe.transpose(1, 2).reshape(
+                    total_q, self.num_heads_local, self.qk_rope_head_dim
+                )
+                attn_out = tpu_pallas_mla_decode_forward(
+                    q_nope_packed,
+                    q_pe_packed,
+                    self.kv_b_proj.weight,
+                    self.kv_a_layernorm.weight,
+                    past_key_values,
+                    self.layer_idx,
+                    num_heads_local=self.num_heads_local,
+                    qk_nope_head_dim=self.qk_nope_head_dim,
+                    v_head_dim=self.v_head_dim,
+                    softmax_scale=self._softmax_scale,
+                    rms_norm_eps=self.kv_a_layernorm.variance_epsilon,
+                )
+                attn_out = attn_out.reshape(
+                    1, total_q, self.num_heads_local * self.v_head_dim
+                ).contiguous()
+                out_mla: torch.Tensor = self.o_proj(attn_out)
+                return out_mla
+
         # --- Read full history per stream and reconstruct K, V ---
         kv_latent_full, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(
             self.layer_idx, "kv_latent"

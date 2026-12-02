@@ -227,3 +227,51 @@ def test_prefill_multi_q_block_causal_masks_future_block():
 
     np.testing.assert_allclose(perturbed[0, :139], base[0, :139], rtol=1e-5, atol=1e-5)
     assert not np.allclose(perturbed[0, 139], base[0, 139])
+
+
+def test_prefill_sliding_window_multi_q_block_matches_reference():
+    q, k_pages, v_pages, block_tables, lengths = _make_prefill(
+        num_seqs=2,
+        q_len=90,
+        num_heads=8,
+        num_kv_heads=2,
+        head_dim=16,
+        page_size=16,
+        max_pages=10,
+        seed=19,
+    )
+    window = 24
+    scale = 1.0 / (q.shape[-1] ** 0.5)
+    got = np.asarray(
+        pallas_paged_prefill_attention(
+            jnp.asarray(q),
+            jnp.asarray(k_pages),
+            jnp.asarray(v_pages),
+            jnp.asarray(block_tables),
+            jnp.asarray(lengths),
+            window=window,
+            interpret=True,
+        )
+    )
+    # NumPy causal + sliding-window reference.
+    num_seqs, q_len, num_heads, _ = q.shape
+    q_per_kv = num_heads // k_pages.shape[0]
+    ref = np.zeros_like(q)
+    for s in range(num_seqs):
+        length = int(lengths[s])
+        k_full = np.concatenate([k_pages[:, block_tables[s, pi]] for pi in range(10)], axis=1)
+        v_full = np.concatenate([v_pages[:, block_tables[s, pi]] for pi in range(10)], axis=1)
+        k_ids = np.arange(k_full.shape[1])
+        for h in range(num_heads):
+            kv = h // q_per_kv
+            for t in range(q_len):
+                q_pos = length - q_len + t
+                scores = (k_full[kv] @ q[s, t, h]) * scale
+                valid = (k_ids <= q_pos) & (k_ids > q_pos - window)
+                scores = np.where(valid, scores, -1e30)
+                scores -= scores.max()
+                w = np.exp(scores)
+                w = np.where(valid, w, 0.0)
+                w /= w.sum()
+                ref[s, t, h] = w @ v_full[kv]
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)

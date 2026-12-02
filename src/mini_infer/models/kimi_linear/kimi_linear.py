@@ -638,6 +638,8 @@ class _KimiMlaAttention(nn.Module):
         x: torch.Tensor,
         layer_state: KimiMlaLayerState | None,
         row_starts: torch.Tensor,
+        *,
+        static_decode: bool = False,
     ) -> torch.Tensor:
         """Args:
         x: `(batch, seq_len, hidden)` new tokens.
@@ -662,29 +664,44 @@ class _KimiMlaAttention(nn.Module):
         kv_new = torch.cat([self.kv_a_layernorm(latent_new), k_rot_new], dim=-1)
         index_new = self.indexer.keys(x) if self.indexer is not None else None
         index_hist = index_new
-        # The one host read of the layer: the end of the longest row.
-        end = int(row_starts.max()) + seq_len
-        if layer_state is None:
-            if end != seq_len:
-                raise ValueError("stateless MLA forward requires row_starts == 0")
-            kv_hist = kv_new
-        else:
+        # On static single-token decode (TPU compile), attend over the full
+        # fixed buffer capacity so there is no host sync or dynamic slice.
+        if layer_state is not None and seq_len == 1 and static_decode:
             capacity = layer_state.kv.shape[1]
-            if end > capacity:
-                raise ValueError(
-                    f"MLA state buffer overflow: writing {seq_len} tokens at "
-                    f"position {end - seq_len} exceeds capacity {capacity}"
-                )
-            kv_hist = _append_rows(layer_state.kv, kv_new, row_starts, end).to(x.dtype)
+            kv_hist = _append_rows(layer_state.kv, kv_new, row_starts, capacity).to(x.dtype)
             if index_new is not None:
                 if layer_state.index_k is None:
                     raise ValueError(
                         "a DSA layer needs a state cache with indexer keys "
                         "(build it with build_kimi_state_cache_specs)"
                     )
-                index_hist = _append_rows(layer_state.index_k, index_new, row_starts, end).to(
+                index_hist = _append_rows(layer_state.index_k, index_new, row_starts, capacity).to(
                     x.dtype
                 )
+        else:
+            # The one host read of the layer: the end of the longest row.
+            end = int(row_starts.max()) + seq_len
+            if layer_state is None:
+                if end != seq_len:
+                    raise ValueError("stateless MLA forward requires row_starts == 0")
+                kv_hist = kv_new
+            else:
+                capacity = layer_state.kv.shape[1]
+                if end > capacity:
+                    raise ValueError(
+                        f"MLA state buffer overflow: writing {seq_len} tokens at "
+                        f"position {end - seq_len} exceeds capacity {capacity}"
+                    )
+                kv_hist = _append_rows(layer_state.kv, kv_new, row_starts, end).to(x.dtype)
+                if index_new is not None:
+                    if layer_state.index_k is None:
+                        raise ValueError(
+                            "a DSA layer needs a state cache with indexer keys "
+                            "(build it with build_kimi_state_cache_specs)"
+                        )
+                    index_hist = _append_rows(layer_state.index_k, index_new, row_starts, end).to(
+                        x.dtype
+                    )
 
         # (batch, q, k) causal mask against each row's own length.
         total_k = kv_hist.shape[1]
@@ -967,13 +984,15 @@ class _KimiDecoderLayer(nn.Module):
         x: torch.Tensor,
         layer_state: KimiKdaLayerState | KimiMlaLayerState | None,
         row_starts: torch.Tensor,
+        *,
+        static_decode: bool = False,
     ) -> torch.Tensor:
         if self.is_kda:
             assert layer_state is None or isinstance(layer_state, KimiKdaLayerState)
             out: torch.Tensor = self.self_attn(x, layer_state)
             return out
         assert layer_state is None or isinstance(layer_state, KimiMlaLayerState)
-        out = self.self_attn(x, layer_state, row_starts)
+        out = self.self_attn(x, layer_state, row_starts, static_decode=static_decode)
         return out
 
     def _ffn(self, x: torch.Tensor) -> torch.Tensor:
@@ -988,11 +1007,18 @@ class _KimiDecoderLayer(nn.Module):
         layer_state: KimiKdaLayerState | KimiMlaLayerState | None,
         row_starts: torch.Tensor,
         block_residual: torch.Tensor | None,
+        *,
+        static_decode: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Returns `(hidden_states, block_residual)`; the second is None
         without AttnRes and `(batch, seq_len, num_blocks, hidden)` with it."""
         if self.attn_res_block_size is None:
-            x = self._attention(self.input_layernorm(hidden_states), layer_state, row_starts)
+            x = self._attention(
+                self.input_layernorm(hidden_states),
+                layer_state,
+                row_starts,
+                static_decode=static_decode,
+            )
             hidden_states = hidden_states + x
             x = self._ffn(self.post_attention_layernorm(hidden_states))
             return hidden_states + x, block_residual
@@ -1013,7 +1039,12 @@ class _KimiDecoderLayer(nn.Module):
             block_residual = torch.cat([block_residual, hidden_states.unsqueeze(-2)], dim=-2)
             prefix_sum = None
 
-        attn_out = self._attention(self.input_layernorm(attn_input), layer_state, row_starts)
+        attn_out = self._attention(
+            self.input_layernorm(attn_input),
+            layer_state,
+            row_starts,
+            static_decode=static_decode,
+        )
         prefix_sum = attn_out if prefix_sum is None else prefix_sum + attn_out
 
         ffn_input = attn_res_mix(
@@ -1075,6 +1106,8 @@ class KimiLinearForCausalLM(BaseCausalLM):
         input_ids: torch.Tensor,
         state_cache: KimiStateCache | None,
         row_starts: torch.Tensor,
+        *,
+        static_decode: bool = False,
     ) -> torch.Tensor:
         hidden = self.model.embed_tokens(input_ids)
         block_residual: torch.Tensor | None = None
@@ -1082,7 +1115,9 @@ class KimiLinearForCausalLM(BaseCausalLM):
             block_residual = hidden.new_zeros(*hidden.shape[:-1], 0, hidden.shape[-1])
         for layer_idx, layer_module in enumerate(self.model.layers):
             layer_state = state_cache.layer(layer_idx) if state_cache is not None else None
-            hidden, block_residual = layer_module(hidden, layer_state, row_starts, block_residual)
+            hidden, block_residual = layer_module(
+                hidden, layer_state, row_starts, block_residual, static_decode=static_decode
+            )
         if block_residual is not None:
             hidden = attn_res_mix(
                 hidden,
@@ -1203,6 +1238,15 @@ class KimiLinearForCausalLM(BaseCausalLM):
         if positions.shape != (batch,):
             raise ValueError(f"positions shape {tuple(positions.shape)} != (B={batch},)")
         return self._run(input_id, state_cache, positions.to(torch.long))
+
+    def decode_step_static(
+        self,
+        input_id: torch.Tensor,
+        positions: torch.Tensor,
+        state_cache: KimiStateCache,
+    ) -> torch.Tensor:
+        """Static-shape ragged decode step with zero host syncs for TPU compilation."""
+        return self._run(input_id, state_cache, positions, static_decode=True)
 
     def _check_cache(self, state_cache: KimiStateCache) -> None:
         if state_cache.num_layers != self.cfg.num_hidden_layers:

@@ -52,6 +52,10 @@ from mini_infer.engine.state_cache_generator import (
     StateCacheGenerator,
     prefill_with_prefix_cache,
 )
+from mini_infer.engine.tpu_compiled_state_decode import (
+    TpuCompiledStateDecode,
+    supports_tpu_compiled_state_decode,
+)
 from mini_infer.exceptions import EngineNotRunningError
 from mini_infer.scheduler.request_state import (
     FinishReason,
@@ -89,11 +93,14 @@ class StateCacheContinuousScheduler:
         max_seq_len: int = 2048,
         prefix_cache: StatePrefixCache | None = None,
         cuda_graph: bool = False,
+        tpu_compile: bool = False,
     ) -> None:
         if max_batch_size <= 0:
             raise ValueError(f"max_batch_size must be positive, got {max_batch_size}")
         if max_seq_len <= 0:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+        if cuda_graph and tpu_compile:
+            raise ValueError("cuda_graph and tpu_compile are mutually exclusive")
         self._generator = generator
         self._model = generator.model
         self._device = generator.device
@@ -103,8 +110,14 @@ class StateCacheContinuousScheduler:
                 f"cuda_graph=True needs a CUDA device and a model with "
                 f"SUPPORTS_DECODE_CUDA_GRAPH; got {type(self._model).__name__} on {self._device}"
             )
+        if tpu_compile and not supports_tpu_compiled_state_decode(self._model, self._device):
+            raise ValueError(
+                f"tpu_compile=True needs a TPU device and a model with "
+                f"decode_step_static; got {type(self._model).__name__} on {self._device}"
+            )
         self._cuda_graph = cuda_graph
-        self._decode_graph: DecodeCudaGraph | None = None
+        self._tpu_compile = tpu_compile
+        self._decode_graph: DecodeCudaGraph | TpuCompiledStateDecode | None = None
         self._max_batch_size = max_batch_size
         self._max_seq_len = max_seq_len
         # Opt-in cross-request prefix sharing. When set, a prompt that extends a
@@ -140,13 +153,16 @@ class StateCacheContinuousScheduler:
             dtype=self._dtype,
         )
         # Capture before any admission: warmup and capture write into every row.
-        self._decode_graph = (
-            DecodeCudaGraph(
+        if self._cuda_graph:
+            self._decode_graph = DecodeCudaGraph(
                 self._model, self._cache, batch_size=self._max_batch_size, device=self._device
             )
-            if self._cuda_graph
-            else None
-        )
+        elif self._tpu_compile:
+            self._decode_graph = TpuCompiledStateDecode(
+                self._model, self._cache, batch_size=self._max_batch_size, device=self._device
+            )
+        else:
+            self._decode_graph = None
         self._slots = [None] * self._max_batch_size
         self._thread = threading.Thread(
             target=self._engine_loop, name="mini-infer-state-cache-continuous-engine", daemon=True

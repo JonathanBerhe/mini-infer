@@ -28,7 +28,10 @@ from typing import Any
 import torch
 from torch.profiler import record_function
 
-from mini_infer.backends.tpu.torchtpu_ops import ensure_torchtpu_pallas_ops_registered
+from mini_infer.backends.tpu.torchtpu_ops import (
+    ensure_torchtpu_mla_op_registered,
+    ensure_torchtpu_pallas_ops_registered,
+)
 from mini_infer.cache.block_pool import BlockPool
 from mini_infer.cache.packed_attention import effective_attention_backend
 from mini_infer.cache.paged_kv_cache import PagedKVCache, StaticStep
@@ -71,14 +74,6 @@ def tpu_compiled_decode_blocker(
         return f"{name} needs `kv_layout='heads_first'`"
     if block_pool.kv_quant is not None:
         return f"{name} writes the uncompressed KV pool only"
-    if any(spec != "full" for spec in block_pool.layer_attention):
-        return f"{name} needs full causal attention on every layer"
-    shapes = {
-        (block_pool.num_kv_heads_for_layer(i), block_pool.head_dim_for_layer(i))
-        for i in range(block_pool.num_layers)
-    }
-    if len(shapes) != 1:
-        return f"{name} needs the same KV head count and head size in every layer"
     return None
 
 
@@ -135,7 +130,24 @@ class TpuCompiledDecode:
         self._entries: dict[tuple[int, int], _CompiledBucket] = {}
 
         if compile_backend == "tpu":
-            ensure_torchtpu_pallas_ops_registered()
+            from mini_infer.models.blocks.mla import MLAAttention
+            from mini_infer.models.blocks.moe.mixtral_moe import prepare_tpu_moe_packs
+
+            prepare_tpu_moe_packs(model)
+            windows: set[int | None] = {
+                spec[1] if isinstance(spec, tuple) else None for spec in block_pool.layer_attention
+            }
+            for window in windows:
+                ensure_torchtpu_pallas_ops_registered(window=window)
+            modules_fn = getattr(model, "modules", None)
+            if callable(modules_fn):
+                mla_eps = {
+                    mod.kv_a_layernorm.variance_epsilon
+                    for mod in modules_fn()
+                    if isinstance(mod, MLAAttention)
+                }
+                for eps in mla_eps:
+                    ensure_torchtpu_mla_op_registered(rms_norm_eps=eps)
 
     @property
     def buckets(self) -> tuple[int, ...]:
@@ -211,9 +223,9 @@ class TpuCompiledDecode:
 
         model = self._model
         kv_tensors: tuple[torch.Tensor, ...] = tuple(
-            t
+            self._pool.storage_for_stream(layer_idx, stream_name)
             for layer_idx in range(self._pool.num_layers)
-            for t in self._pool.storage_for_layer(layer_idx)
+            for stream_name in self._pool.stream_names(layer_idx)
         )
 
         def _forward_fn(

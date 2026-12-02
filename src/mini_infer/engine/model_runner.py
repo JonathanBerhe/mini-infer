@@ -144,7 +144,12 @@ class ModelRunner:
         # on full layers, which neither flash-attn 2 nor FlashInfer
         # prefill supports — they need our materialized SDPA fallback).
         # Mirrors vLLM's `verify_and_update_config` model-side override.
-        required_backend = model.required_attention_backend()
+        required_for_fn = getattr(model, "required_attention_backend_for", None)
+        required_backend = (
+            required_for_fn(resolved)
+            if callable(required_for_fn)
+            else model.required_attention_backend()
+        )
         if required_backend is not None and required_backend != attention_backend:
             logger.info(
                 "Forcing attention_backend=%r for %s (required by model; was %r)",

@@ -100,6 +100,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float,
+        window: int | None = None,
         interpret: bool,
     ) -> Array:
         """Launch the paged decode attention over canonical shapes.
@@ -117,6 +118,9 @@ if _JAX_AVAILABLE:
         every KV block exactly (page_size, head_dim) == the array's last two
         dims, legal for any page size; JAX's production paged kernel makes the
         same choice. q gains a singleton axis for the same reason.
+
+        When `window` is a positive int, each query at position `length - 1`
+        attends only to keys in `[max(0, length - window), length)`.
         """
         num_seqs, num_heads, head_dim = q.shape
         num_kv_heads, _num_pages, page_size, _ = k_pages.shape
@@ -154,11 +158,16 @@ if _JAX_AVAILABLE:
                 acc_scratch[...] = jnp.zeros_like(acc_scratch)
 
             length = lengths_ref[seq_index]  # scalar context length for this seq
+            page_start = page_index * page_size
+            min_k = jnp.maximum(length - window, 0) if window is not None else 0
+            page_active = (
+                (page_start + page_size > min_k) & (page_start < length)
+                if window is not None
+                else (page_start < length)
+            )
 
-            # Skip padded pages beyond the sequence's active context. Combined
-            # with clamped KV index maps, trailing bucket slots avoid both HBM
-            # DMA transfers and MXU/VPU compute.
-            @pl.when(page_index * page_size < length)  # type: ignore[untyped-decorator]
+            # Skip pages outside the active window or beyond context length.
+            @pl.when(page_active)  # type: ignore[untyped-decorator]
             def _compute() -> None:
                 q_mat = q_ref[...].reshape(q_per_kv, head_dim)  # (q_per_kv, head_dim)
                 k = k_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
@@ -172,11 +181,16 @@ if _JAX_AVAILABLE:
                 )
                 scores = scores * scale  # (q_per_kv, page_size)
 
-                # Ragged mask: absolute key positions for this page, valid < length.
-                positions = page_index * page_size + jax.lax.broadcasted_iota(
+                # Ragged + optional sliding-window mask for this page.
+                positions = page_start + jax.lax.broadcasted_iota(
                     jnp.int32, (q_per_kv, page_size), 1
                 )
-                scores = jnp.where(positions < length, scores, _MASK_NEG)
+                valid = (
+                    (positions >= min_k) & (positions < length)
+                    if window is not None
+                    else (positions < length)
+                )
+                scores = jnp.where(valid, scores, _MASK_NEG)
 
                 # Online-softmax fold for all q_per_kv heads in this KV group.
                 m_prev = m_scratch[...]  # (q_per_kv, 1)
@@ -186,6 +200,8 @@ if _JAX_AVAILABLE:
                 m_cur = jnp.max(scores, axis=-1, keepdims=True)  # (q_per_kv, 1)
                 m_new = jnp.maximum(m_prev, m_cur)
                 p = jnp.exp(scores - m_new)  # (q_per_kv, page_size)
+                if window is not None:
+                    p = jnp.where(valid, p, 0.0)
                 correction = jnp.exp(m_prev - m_new)  # (q_per_kv, 1)
                 l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
                 acc_new = correction * acc_prev + jax.lax.dot_general(
@@ -209,15 +225,15 @@ if _JAX_AVAILABLE:
                     (acc_scratch[...] / safe_l).reshape(out_ref.shape).astype(out_ref.dtype)
                 )
 
-        # index_maps receive the grid indices followed by the scalar-prefetch
-        # arrays (block table, lengths). Reshape q into (num_seqs, num_kv_heads,
-        # q_per_kv, head_dim) so every block's last two dims equal the array's
-        # last two dims (satisfying the TPU tiling rule for any q_per_kv).
-        # Clamp trailing page indices to the sequence's last active page so
+        # Clamp out-of-window and trailing page indices to active page bounds so
         # Mosaic sees identical coordinates and skips redundant HBM DMA loads.
         def _kv_index_map(s: Any, kv_h: Any, p: Any, bt: Any, ln: Any) -> tuple[Any, Any, int, int]:
             last_page = jnp.maximum(ln[s] - 1, 0) // page_size
-            safe_p = jnp.minimum(p, last_page)
+            if window is not None:
+                first_page = jnp.maximum(ln[s] - window, 0) // page_size
+                safe_p = jnp.clip(p, first_page, last_page)
+            else:
+                safe_p = jnp.minimum(p, last_page)
             return (kv_h, bt[s, safe_p], 0, 0)
 
         q_spec = pl.BlockSpec(
@@ -262,6 +278,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Array:
         """Paged, ragged decode attention via a Pallas TPU kernel.
@@ -328,6 +345,9 @@ if _JAX_AVAILABLE:
         if k_pages.shape[3] != head_dim:
             raise ValueError(f"head_dim mismatch: q has {head_dim}, k_pages has {k_pages.shape[3]}")
 
+        if window is not None and window <= 0:
+            raise ValueError(f"window must be a positive int when set; got {window}")
+
         effective_scale = scale if scale is not None else 1.0 / (head_dim**0.5)
         # Scalar-prefetch inputs must be integer and live in SMEM; normalise dtype.
         block_tables = block_tables.astype(jnp.int32)
@@ -340,6 +360,7 @@ if _JAX_AVAILABLE:
             block_tables,
             lengths,
             scale=effective_scale,
+            window=window,
             interpret=interpret,
         )
 
@@ -363,6 +384,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float,
+        window: int | None = None,
         interpret: bool,
     ) -> Array:
         """Launch paged prefill / multi-query attention.
@@ -411,12 +433,20 @@ if _JAX_AVAILABLE:
 
             length = lengths_ref[seq_index]
             page_start = page_index * page_size
-            last_q_idx = jnp.minimum((q_block_index + 1) * bq, q_len) - 1
+            q_block_start = q_block_index * bq
+            last_q_idx = jnp.minimum(q_block_start + bq, q_len) - 1
             max_q_pos = (length - q_len) + last_q_idx
+            min_q_pos = (length - q_len) + q_block_start
+            min_k = jnp.maximum(min_q_pos - window + 1, 0) if window is not None else 0
+            page_active = (
+                (page_start + page_size > min_k) & (page_start <= max_q_pos) & (page_start < length)
+                if window is not None
+                else ((page_start <= max_q_pos) & (page_start < length))
+            )
 
-            # Skip pages that start after every query in this block or after
-            # the active context length.
-            @pl.when((page_start <= max_q_pos) & (page_start < length))  # type: ignore[untyped-decorator]
+            # Skip pages outside the sliding window, after every query in this
+            # block, or after the active context length.
+            @pl.when(page_active)  # type: ignore[untyped-decorator]
             def _compute() -> None:
                 q_mat = q_ref[...].reshape(q_rows, head_dim)
                 k = k_ref[...].reshape(page_size, head_dim)
@@ -433,10 +463,12 @@ if _JAX_AVAILABLE:
                 # Rows are laid out as (q_per_kv, bq) with power-of-two bq, so
                 # bitwise AND recovers the intra-block query offset with no div.
                 row_ids = jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 0)
-                q_idx = q_block_index * bq + (row_ids & bq_mask)
+                q_idx = q_block_start + (row_ids & bq_mask)
                 q_pos = (length - q_len) + q_idx
                 k_pos = page_start + jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 1)
                 valid = (k_pos <= q_pos) & (q_idx < q_len)
+                if window is not None:
+                    valid = valid & (k_pos > q_pos - window)
                 scores = jnp.where(valid, scores, _MASK_NEG)
 
                 m_prev = m_scratch[...]  # (q_rows, 1)
@@ -476,7 +508,12 @@ if _JAX_AVAILABLE:
             last_q_idx = jnp.minimum((qb + 1) * bq, q_len) - 1
             max_q_pos = (ln[s] - q_len) + last_q_idx
             last_page = jnp.maximum(jnp.minimum(max_q_pos, ln[s] - 1), 0) // page_size
-            safe_p = jnp.minimum(p, last_page)
+            if window is not None:
+                min_q_pos = (ln[s] - q_len) + qb * bq
+                first_page = jnp.maximum(min_q_pos - window + 1, 0) // page_size
+                safe_p = jnp.clip(p, first_page, last_page)
+            else:
+                safe_p = jnp.minimum(p, last_page)
             return (kv_h, bt[s, safe_p], 0, 0)
 
         q_spec = pl.BlockSpec(
@@ -535,6 +572,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Array:
         """Paged prefill / multi-query attention via a Pallas TPU kernel.
@@ -600,6 +638,9 @@ if _JAX_AVAILABLE:
         if k_pages.shape[3] != head_dim:
             raise ValueError(f"head_dim mismatch: q has {head_dim}, k_pages has {k_pages.shape[3]}")
 
+        if window is not None and window <= 0:
+            raise ValueError(f"window must be a positive int when set; got {window}")
+
         effective_scale = scale if scale is not None else 1.0 / (head_dim**0.5)
         block_tables = block_tables.astype(jnp.int32)
         lengths = lengths.astype(jnp.int32)
@@ -611,6 +652,7 @@ if _JAX_AVAILABLE:
             block_tables,
             lengths,
             scale=effective_scale,
+            window=window,
             interpret=interpret,
         )
 
@@ -623,6 +665,7 @@ if _JAX_AVAILABLE:
         q_lens: Array,
         *,
         scale: float,
+        window: int | None = None,
         interpret: bool,
     ) -> Array:
         """Launch paged attention over a mixed prefill/decode batch.
@@ -676,8 +719,18 @@ if _JAX_AVAILABLE:
             q_block_start = q_block_index * bq
             last_q_idx = jnp.minimum(q_block_start + bq, q_len_s) - 1
             max_q_pos = (length - q_len_s) + last_q_idx
+            min_q_pos = (length - q_len_s) + q_block_start
+            min_k = jnp.maximum(min_q_pos - window + 1, 0) if window is not None else 0
+            page_active = (
+                (q_block_start < q_len_s)
+                & (page_start + page_size > min_k)
+                & (page_start <= max_q_pos)
+                & (page_start < length)
+                if window is not None
+                else ((q_block_start < q_len_s) & (page_start <= max_q_pos) & (page_start < length))
+            )
 
-            @pl.when((q_block_start < q_len_s) & (page_start <= max_q_pos) & (page_start < length))  # type: ignore[untyped-decorator]
+            @pl.when(page_active)  # type: ignore[untyped-decorator]
             def _compute() -> None:
                 q_mat = q_ref[...].reshape(q_rows, head_dim)
                 k = k_ref[...].reshape(page_size, head_dim)
@@ -696,6 +749,8 @@ if _JAX_AVAILABLE:
                 q_pos = (length - q_len_s) + q_idx
                 k_pos = page_start + jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 1)
                 valid = (k_pos <= q_pos) & (q_idx < q_len_s)
+                if window is not None:
+                    valid = valid & (k_pos > q_pos - window)
                 scores = jnp.where(valid, scores, _MASK_NEG)
 
                 m_prev = m_scratch[...]  # (q_rows, 1)
@@ -739,7 +794,16 @@ if _JAX_AVAILABLE:
                 jnp.maximum(jnp.minimum(max_q_pos, ln[s] - 1), 0) // page_size,
                 0,
             )
-            safe_p = jnp.minimum(p, last_page)
+            if window is not None:
+                min_q_pos = (ln[s] - q_len_s) + qb * bq
+                first_page = jnp.where(
+                    active_block,
+                    jnp.maximum(min_q_pos - window + 1, 0) // page_size,
+                    0,
+                )
+                safe_p = jnp.clip(p, first_page, last_page)
+            else:
+                safe_p = jnp.minimum(p, last_page)
             return (kv_h, bt[s, safe_p], 0, 0)
 
         q_spec = pl.BlockSpec(
@@ -799,6 +863,7 @@ if _JAX_AVAILABLE:
         q_lens: Array,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Array:
         """Paged attention over a mixed prefill/decode batch, in one launch.
@@ -886,6 +951,9 @@ if _JAX_AVAILABLE:
         if k_pages.shape[3] != head_dim:
             raise ValueError(f"head_dim mismatch: q has {head_dim}, k_pages has {k_pages.shape[3]}")
 
+        if window is not None and window <= 0:
+            raise ValueError(f"window must be a positive int when set; got {window}")
+
         effective_scale = scale if scale is not None else 1.0 / (head_dim**0.5)
         block_tables = block_tables.astype(jnp.int32)
         lengths = lengths.astype(jnp.int32)
@@ -899,6 +967,7 @@ if _JAX_AVAILABLE:
             lengths,
             q_lens,
             scale=effective_scale,
+            window=window,
             interpret=interpret,
         )
 
@@ -912,6 +981,7 @@ else:
         lengths: Any,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Any:
         """Fallback when JAX is absent: raise a clear error rather than crash on import.
@@ -932,6 +1002,7 @@ else:
         lengths: Any,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Any:
         """Fallback when JAX is absent; gate on `supports_pallas_paged_attention()`."""
@@ -949,6 +1020,7 @@ else:
         q_lens: Any,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Any:
         """Fallback when JAX is absent; gate on `supports_pallas_paged_attention()`."""

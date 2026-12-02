@@ -28,3 +28,4 @@ Each row links to the report or ADR that measured it.
 | [TorchTPU static decode, 32 requests](2026-11-29-torchtpu-v5e-v6e.md) | Qwen2.5-0.5B | 1x TPU v5e | 7,338.7 tokens per second, 99.1% duty cycle (1,668x over eager) |
 | [TorchTPU long-context decode, 32 requests](2026-11-29-torchtpu-v5e-v6e.md) | Qwen2.5-0.5B | 1x TPU v6e | 6.35x faster at 1,024 context (2,351.2 tok/s) and 5.52x at 2,048 context with `block_size=128` |
 | [TorchTPU TP=4 SPMD decode, 32 requests](2026-11-29-torchtpu-v5e-v6e.md) | Qwen2.5-7B | 4x TPU v5e / 4x TPU v6e | 4,620.0 tok/s on v5e-4 (`99.4%` duty); 5,928.2 tok/s short, 4,423.5 at 1k, 3,017.9 at 2k on v6e-4 |
+| [TorchTPU sliding-window decode, 32 requests](2026-12-02-torchtpu-model-coverage.md) | Gemma 3 1B | 1x TPU v5e | 6,966.4 tok/s (`4.59 ms/step`, 56.5x over eager at batch 1); all 8 architectures pass parity (`cos >= 0.999986`) |
