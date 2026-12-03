@@ -1,9 +1,12 @@
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from mini_infer.cache.prefix_cache import PrefixCache
+
+if TYPE_CHECKING:
+    from mini_infer.cache.host_block_pool import HostBlockPool
 from mini_infer.cache.turbo_quant import (
     dequantize_kv_block,
     generate_rotation_matrices,
@@ -118,6 +121,7 @@ class BlockPool:
         layer_attention: list[LayerAttentionSpec] | None = None,
         layer_kv_shape: list[tuple[int, int]] | None = None,
         layer_streams: list[list[StreamSpec]] | None = None,
+        host_pool: "HostBlockPool | None" = None,
     ) -> None:
         if num_blocks <= 0:
             raise ValueError(f"num_blocks must be positive, got {num_blocks}")
@@ -569,6 +573,9 @@ class BlockPool:
 
         self._free_list: list[int] = list(range(num_blocks))
         self._prefix_cache = prefix_cache
+        self._host_pool: HostBlockPool | None = None
+        if host_pool is not None:
+            self.attach_host_pool(host_pool)
 
     @property
     def num_free_blocks(self) -> int:
@@ -732,16 +739,35 @@ class BlockPool:
     def prefix_cache(self) -> PrefixCache | None:
         return self._prefix_cache
 
+    @property
+    def host_pool(self) -> "HostBlockPool | None":
+        return self._host_pool
+
+    def attach_host_pool(self, host_pool: "HostBlockPool") -> None:
+        """Attach a `HostBlockPool` for tier-2 prefix offloading and swap preemption."""
+        if self._kv_quant is not None:
+            raise NotImplementedError(
+                f"HostBlockPool requires kv_quant=None; got kv_quant={self._kv_quant!r}"
+            )
+        if host_pool.block_size != self.block_size:
+            raise ValueError(
+                f"host_pool.block_size={host_pool.block_size} disagrees with "
+                f"pool block_size={self.block_size}"
+            )
+        self._host_pool = host_pool
+
     def allocate(self) -> int:
         if self._free_list:
             return self._free_list.pop()
         # Free pool empty: ask the prefix cache to surrender its oldest unreferenced
-        # block. Returns None if the cache is empty or every cached block is pinned
-        # by a running slot, in which case we genuinely have no memory.
+        # block. When a host pool is attached, offload the block to host RAM first.
         if self._prefix_cache is not None:
-            evicted = self._prefix_cache.evict_lru()
+            evicted = self._prefix_cache.evict_lru_entry()
             if evicted is not None:
-                return evicted
+                block_id, block_hash, token_ids = evicted
+                if self._host_pool is not None:
+                    self._host_pool.offload_prefix_block(self, block_id, block_hash, token_ids)
+                return block_id
         raise OutOfMemoryError("BlockPool: no free blocks available")
 
     def free(self, block_id: int) -> None:

@@ -55,8 +55,9 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -170,7 +171,16 @@ class ContinuousScheduler:
         dspark: DSparkSpec | None = None,
         proposer: DraftProposer | None = None,
         async_sampling: bool | None = None,
+        preemption_mode: Literal["cancel", "recompute", "swap"] = "cancel",
     ) -> None:
+        if preemption_mode not in {"cancel", "recompute", "swap"}:
+            raise ValueError(
+                f"preemption_mode must be 'cancel', 'recompute', or 'swap'; got {preemption_mode!r}"
+            )
+        if preemption_mode == "swap" and runner.block_pool.host_pool is None:
+            raise ValueError(
+                "preemption_mode='swap' requires a BlockPool with an attached HostBlockPool"
+            )
         if dspark is not None and proposer is not None:
             raise ValueError("pass either dspark or proposer, not both")
         active_proposer: DraftProposer | None = dspark if dspark is not None else proposer
@@ -197,6 +207,7 @@ class ContinuousScheduler:
             )
         self._runner = runner
         self._proposer = active_proposer
+        self._preemption_mode: Literal["cancel", "recompute", "swap"] = preemption_mode
         self._max_concurrent = max_concurrent
         self._decode_headroom = decode_headroom_blocks
         self._chunk_size = chunk_size
@@ -211,6 +222,7 @@ class ContinuousScheduler:
         # The ids of the last forward while the host has not read them.
         self._deferred: _DeferredTokens | None = None
         self._waiting: queue.Queue[RunningRequest] = queue.Queue()
+        self._preempted: deque[RunningRequest] = deque()
         self._running: list[RunningRequest] = []
         self._batched_cache: PagedKVCache | None = None
         # Slot lengths before the packed forward, for `_roll_back_partial_append`.
@@ -314,6 +326,13 @@ class ContinuousScheduler:
         """
         self._deferred = None
         leftover = [r for r in self._running if r.state != RequestState.DONE]
+        host_pool = self._runner.block_pool.host_pool
+        while self._preempted:
+            preempted_req = self._preempted.popleft()
+            if preempted_req.swapped_slot is not None and host_pool is not None:
+                host_pool.free_swapped_blocks(preempted_req.swapped_slot.host_block_ids)
+                preempted_req.swapped_slot = None
+            leftover.append(preempted_req)
         while True:
             try:
                 leftover.append(self._waiting.get_nowait())
@@ -365,7 +384,7 @@ class ContinuousScheduler:
                     logger.warning("engine OOM during step; preempting youngest in-flight request")
                     self._preempt_on_oom()
                 # When fully idle, wait briefly so we don't spin the CPU.
-                if not self._running and self._waiting.empty():
+                if not self._running and not self._preempted and self._waiting.empty():
                     self._stop_event.wait(timeout=self.IDLE_SLEEP_SECONDS)
         except Exception:
             logger.exception("engine thread crashed")
@@ -399,8 +418,63 @@ class ContinuousScheduler:
             return
         # `_running` preserves admission order; youngest is at the back.
         victim = candidates[-1]
-        self._finish(victim, "cancelled")
-        self._reap_done()
+        alive_count = sum(1 for r in self._running if r.state != RequestState.DONE)
+        if self._preemption_mode == "cancel" or alive_count <= 1:
+            self._finish(victim, "cancelled")
+            self._reap_done()
+            return
+        if self._preemption_mode == "swap":
+            if self._preempt_swap(victim):
+                return
+            logger.warning("host pool full during swap preemption; falling back to recompute")
+        self._preempt_recompute(victim)
+
+    def _evict_running_slot(self, victim: RunningRequest) -> None:
+        """Remove `victim` from `self._running` and shift later `batch_idx` values."""
+        old_idx = victim.batch_idx
+        self._running.remove(victim)
+        victim.batch_idx = None
+        victim.spec = None
+        self._deferred = None
+        if old_idx is not None:
+            for surviving in self._running:
+                if surviving.batch_idx is not None and surviving.batch_idx > old_idx:
+                    surviving.batch_idx -= 1
+        if not self._running and self._batched_cache is not None:
+            self._batched_cache = None
+
+    def _preempt_swap(self, victim: RunningRequest) -> bool:
+        """Move `victim`'s KV blocks to `HostBlockPool` and park it in `_preempted`."""
+        if self._batched_cache is None or victim.batch_idx is None:
+            return False
+        slot_len = self._batched_cache.seq_lens_list()[victim.batch_idx]
+        if slot_len == 0:
+            self._batched_cache.remove_request(victim.batch_idx)
+            self._evict_running_slot(victim)
+            victim.state = RequestState.WAITING
+            self._preempted.appendleft(victim)
+            return True
+        try:
+            swapped = self._batched_cache.swap_out_slot(victim.batch_idx)
+        except OutOfMemoryError:
+            return False
+        self._evict_running_slot(victim)
+        victim.swapped_slot = swapped
+        self._preempted.appendleft(victim)
+        return True
+
+    def _preempt_recompute(self, victim: RunningRequest) -> None:
+        """Drop `victim`'s GPU KV blocks and re-queue it to re-prefill its history."""
+        if self._batched_cache is not None and victim.batch_idx is not None:
+            self._batched_cache.remove_request(victim.batch_idx)
+        self._evict_running_slot(victim)
+        victim.last_logits = None
+        victim.tokens_prefilled = 0
+        if victim.tokens_generated:
+            victim.recompute_prefill_ids = [*victim.prompt_token_ids, *victim.tokens_generated]
+            victim.pending_decode_tokens = None
+        victim.state = RequestState.WAITING
+        self._preempted.appendleft(victim)
 
     def _roll_back_partial_append(self) -> None:
         """Return every slot to the length it had before the forward that raised.
@@ -466,6 +540,16 @@ class ContinuousScheduler:
                 RequestState.DECODING,
             )
         ]
+
+        # A swapped-in DECODING request rejoined `_running` inside `_admit_waiting`
+        # after `_sample_decoders` ran; carry over its already-emitted pending tokens.
+        for req in alive:
+            if (
+                req.state == RequestState.DECODING
+                and id(req) not in sampled_decode_tokens
+                and req.pending_decode_tokens is not None
+            ):
+                sampled_decode_tokens[id(req)] = req.pending_decode_tokens
 
         # Snapshot the phase BEFORE `_packed_forward` mutates request states
         # (e.g. PREFILLING -> DECODING when the last chunk lands).
@@ -536,7 +620,7 @@ class ContinuousScheduler:
                 or deferred.row_of(req) is None
             ):
                 return False
-        return len(alive) >= self._max_concurrent or self._waiting.empty()
+        return len(alive) >= self._max_concurrent or (not self._preempted and self._waiting.empty())
 
     def _async_decode_step(self, step_start: float) -> None:
         """A decode step that starts before the host reads the tokens it feeds.
@@ -669,10 +753,75 @@ class ContinuousScheduler:
         """
         block_pool = self._runner.block_pool
         prefix_cache = block_pool.prefix_cache
+        host_pool = block_pool.host_pool
+        block_size = block_pool.block_size
         # Count seated requests only. A request that admission ends on the spot
         # (cancelled, empty, or rejected) holds no slot and must not block the
         # waiter behind it.
         seated = sum(1 for r in self._running if r.state != RequestState.DONE)
+
+        # Resume preempted (swapped or recompute) requests ahead of new arrivals.
+        while seated < self._max_concurrent and self._preempted:
+            resuming = self._preempted[0]
+            if resuming.cancel_event.is_set():
+                self._preempted.popleft()
+                if resuming.swapped_slot is not None and host_pool is not None:
+                    host_pool.free_swapped_blocks(resuming.swapped_slot.host_block_ids)
+                    resuming.swapped_slot = None
+                self._finish(resuming, "cancelled")
+                self._running.append(resuming)
+                continue
+
+            available_blocks = block_pool.num_free_blocks
+            if prefix_cache is not None:
+                available_blocks += prefix_cache.num_evictable
+
+            if resuming.swapped_slot is not None:
+                swapped = resuming.swapped_slot
+                needed = len(swapped.host_block_ids)
+                if needed > block_pool.num_blocks:
+                    self._preempted.popleft()
+                    if host_pool is not None:
+                        host_pool.free_swapped_blocks(swapped.host_block_ids)
+                    resuming.swapped_slot = None
+                    self._finish(resuming, "cancelled")
+                    self._running.append(resuming)
+                    continue
+                required = min(block_pool.num_blocks, needed + self._decode_headroom)
+                if available_blocks < required:
+                    return
+                if self._batched_cache is None:
+                    self._batched_cache = PagedKVCache(block_pool)
+                resuming.batch_idx = self._batched_cache.swap_in_slot(swapped)
+                resuming.swapped_slot = None
+                self._preempted.popleft()
+                self._running.append(resuming)
+                seated += 1
+                continue
+
+            prefill_ids = (
+                resuming.recompute_prefill_ids
+                if resuming.recompute_prefill_ids is not None
+                else resuming.prompt_token_ids
+            )
+            needed = math.ceil(len(prefill_ids) / block_size)
+            if needed > block_pool.num_blocks:
+                self._preempted.popleft()
+                self._finish(resuming, "cancelled")
+                self._running.append(resuming)
+                continue
+            required = min(block_pool.num_blocks, needed + self._decode_headroom)
+            if available_blocks < required:
+                return
+            if self._batched_cache is None:
+                self._batched_cache = PagedKVCache(block_pool)
+            resuming.batch_idx = self._batched_cache.add_request_slot(prompt_token_ids=prefill_ids)
+            resuming.tokens_prefilled = self._batched_cache.seq_lens_list()[resuming.batch_idx]
+            resuming.state = RequestState.PREFILLING
+            self._preempted.popleft()
+            self._running.append(resuming)
+            seated += 1
+
         while seated < self._max_concurrent:
             try:
                 running = self._waiting.get_nowait()
@@ -978,6 +1127,11 @@ class ContinuousScheduler:
             # `_running` in slot order. A mismatch writes K/V at another request's positions.
             assert req.batch_idx is not None and req.batch_idx == index
             if req.state in (RequestState.PREFILLING, RequestState.CHUNKED_PREFILLING):
+                active_prefill_ids = (
+                    req.recompute_prefill_ids
+                    if req.recompute_prefill_ids is not None
+                    else req.prompt_token_ids
+                )
                 chunk_start = req.tokens_prefilled
                 # The slot length and the prefill counter advance together. A slot
                 # ahead of its counter holds positions that an append claimed and
@@ -986,8 +1140,8 @@ class ContinuousScheduler:
                     f"prefill at {chunk_start} disagrees with slot length "
                     f"{cache_seq_lens[req.batch_idx]}"
                 )
-                chunk_end = min(chunk_start + self._chunk_size, len(req.prompt_token_ids))
-                chunk_tokens = req.prompt_token_ids[chunk_start:chunk_end]
+                chunk_end = min(chunk_start + self._chunk_size, len(active_prefill_ids))
+                chunk_tokens = active_prefill_ids[chunk_start:chunk_end]
                 # With no rows, the last-position slice reads a neighbor's logits.
                 # Admission and the prefix cache keep at least one token here.
                 assert chunk_tokens, "prefilling request contributed no tokens"
@@ -1059,8 +1213,14 @@ class ContinuousScheduler:
                         cu_seqlens_q[index],
                         cu_seqlens_q[index + 1],
                     )
-                if req.tokens_prefilled == len(req.prompt_token_ids):
+                active_prefill_len = (
+                    len(req.recompute_prefill_ids)
+                    if req.recompute_prefill_ids is not None
+                    else len(req.prompt_token_ids)
+                )
+                if req.tokens_prefilled == active_prefill_len:
                     req.state = RequestState.DECODING
+                    req.recompute_prefill_ids = None
                     req.last_logits = packed_logits[0, last_pos, :]
                 else:
                     req.state = RequestState.CHUNKED_PREFILLING

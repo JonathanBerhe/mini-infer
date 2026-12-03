@@ -16,6 +16,7 @@ from mini_infer.engine.sampler import SamplingParams
 from mini_infer.exceptions import EngineNotRunningError, RequestFailedError
 
 if TYPE_CHECKING:
+    from mini_infer.cache.paged_kv_cache import SwappedSlot
     from mini_infer.engine.proposer import DraftState, SpecSummary
     from mini_infer.engine.stop_sequences import StopSequenceMatcher
     from mini_infer.engine.tokenizer import TextStream
@@ -171,6 +172,8 @@ class RunningRequest:
     text_stream: "TextStream | None" = None
     stop_matcher: "StopSequenceMatcher | None" = None
     pending_decode_tokens: list[int] | None = None
+    swapped_slot: "SwappedSlot | None" = None
+    recompute_prefill_ids: list[int] | None = None
     spec: "DraftState | None" = None
     spec_summary: "SpecSummary | None" = None
     finish_reason: FinishReason | None = None

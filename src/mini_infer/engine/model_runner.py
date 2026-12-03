@@ -6,6 +6,12 @@ from typing import Any
 import torch
 
 from mini_infer.cache.block_pool import BlockPool
+from mini_infer.cache.host_block_pool import HostBlockPool
+from mini_infer.cache.kv_sizing import (
+    DEFAULT_GPU_MEMORY_UTILIZATION,
+    bytes_per_block,
+    estimate_num_blocks_for_device,
+)
 from mini_infer.cache.packed_attention import effective_attention_backend
 from mini_infer.cache.paged_kv_cache import PagedKVCache
 from mini_infer.cache.prefix_cache import PrefixCache
@@ -88,7 +94,7 @@ class ModelRunner:
         *,
         device: str = "auto",
         dtype: torch.dtype | None = None,
-        num_blocks: int = DEFAULT_NUM_BLOCKS,
+        num_blocks: int | None = DEFAULT_NUM_BLOCKS,
         block_size: int = DEFAULT_BLOCK_SIZE,
         prefix_cache: bool = False,
         quant: str | None = None,
@@ -97,6 +103,8 @@ class ModelRunner:
         attention_backend: str = "flash_attn",
         cuda_graph: bool = False,
         prefill_graph: bool = False,
+        gpu_memory_utilization: float | None = None,
+        host_offload_blocks: int = 0,
     ) -> "ModelRunner":
         """Load a model and build its block pool.
 
@@ -151,8 +159,40 @@ class ModelRunner:
                 effective_backend,
             )
         prefix_cache_obj = PrefixCache(block_size=block_size) if prefix_cache else None
+        layer_kv_shape = model.per_layer_kv_shape()
+        layer_streams = model.per_layer_streams()
+        if num_blocks is None or gpu_memory_utilization is not None:
+            utilization = (
+                DEFAULT_GPU_MEMORY_UTILIZATION
+                if gpu_memory_utilization is None
+                else gpu_memory_utilization
+            )
+            bpb = bytes_per_block(
+                block_size=block_size,
+                num_layers=dims.num_layers,
+                num_kv_heads=dims.num_kv_heads,
+                head_dim=dims.head_dim,
+                dtype=actual_dtype,
+                kv_quant=kv_quant,
+                layer_kv_shape=layer_kv_shape,
+                layer_streams=layer_streams,
+            )
+            resolved_num_blocks = estimate_num_blocks_for_device(
+                device=resolved,
+                block_bytes=bpb,
+                gpu_memory_utilization=utilization,
+                fallback_blocks=DEFAULT_NUM_BLOCKS,
+            )
+            logger.info(
+                "Auto-sized KV pool: num_blocks=%d (block_bytes=%d, utilization=%.2f)",
+                resolved_num_blocks,
+                bpb,
+                utilization,
+            )
+        else:
+            resolved_num_blocks = num_blocks
         block_pool = BlockPool(
-            num_blocks=num_blocks,
+            num_blocks=resolved_num_blocks,
             block_size=block_size,
             num_layers=dims.num_layers,
             num_kv_heads=dims.num_kv_heads,
@@ -163,9 +203,13 @@ class ModelRunner:
             kv_quant=kv_quant,
             attention_backend=attention_backend,
             layer_attention=model.per_layer_attention(),
-            layer_kv_shape=model.per_layer_kv_shape(),
-            layer_streams=model.per_layer_streams(),
+            layer_kv_shape=layer_kv_shape,
+            layer_streams=layer_streams,
         )
+        if host_offload_blocks > 0:
+            block_pool.attach_host_pool(
+                HostBlockPool.for_device_pool(block_pool, num_blocks=host_offload_blocks)
+            )
 
         runner = cls(model=model, tokenizer=tokenizer, device=resolved, block_pool=block_pool)
         if cuda_graph:

@@ -191,17 +191,22 @@ class PrefixCache:
             # Newly evictable; insertion order = LRU order, so append to end.
             self._evictable[block_id] = None
 
+    def evict_lru_entry(self) -> tuple[int, bytes, tuple[int, ...]] | None:
+        """Remove the oldest refcount=0 block and return `(block_id, block_hash, token_ids)`."""
+        if not self._evictable:
+            return None
+        block_id, _ = self._evictable.popitem(last=False)
+        block_hash = self._block_to_hash.pop(block_id)
+        entry = self._entries.pop(block_hash)
+        return block_id, block_hash, entry.token_ids
+
     def evict_lru(self) -> int | None:
         """Remove the oldest refcount=0 block; return its block_id (or None).
 
         Caller (BlockPool) returns the freed block_id to its free list.
         """
-        if not self._evictable:
-            return None
-        block_id, _ = self._evictable.popitem(last=False)
-        block_hash = self._block_to_hash.pop(block_id)
-        del self._entries[block_hash]
-        return block_id
+        evicted = self.evict_lru_entry()
+        return None if evicted is None else evicted[0]
 
     def is_cached(self, block_id: int) -> bool:
         return block_id in self._block_to_hash
