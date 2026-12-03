@@ -239,3 +239,56 @@ class KimiStateCache:
                 dst.kv[dst_row, :span] = src.kv[src_row, :span]
                 if src.index_k is not None and dst.index_k is not None:
                     dst.index_k[dst_row, :span] = src.index_k[src_row, :span]
+
+    def snapshot_row(self, *, row: int = 0) -> dict[str, object]:
+        """Clone row `row` across all KDA and MLA layers for prefix caching."""
+        pos = self.start_pos
+        layers: list[tuple[object, ...]] = []
+        for layer in self._layers:
+            if isinstance(layer, KimiKdaLayerState):
+                layers.append(
+                    (
+                        "kda",
+                        layer.recurrent_state[row : row + 1].clone(),
+                        layer.conv_q[row : row + 1].clone(),
+                        layer.conv_k[row : row + 1].clone(),
+                        layer.conv_v[row : row + 1].clone(),
+                    )
+                )
+            else:
+                idx_snap = (
+                    None if layer.index_k is None else layer.index_k[row : row + 1, :pos].clone()
+                )
+                layers.append(("mla", layer.kv[row : row + 1, :pos].clone(), idx_snap))
+        return {"kind": "kimi", "position": pos, "layers": layers}
+
+    def restore_row(self, snapshot: dict[str, object], *, row: int = 0) -> None:
+        """Restore a row snapshot produced by `snapshot_row` into row `row`."""
+        if snapshot.get("kind") != "kimi":
+            raise TypeError(f"expected kimi snapshot, got {snapshot.get('kind')!r}")
+        raw_layers = snapshot["layers"]
+        assert isinstance(raw_layers, list)
+        if len(raw_layers) != self.num_layers:
+            raise ValueError("snapshot layer count does not match the target KimiStateCache")
+        for layer_idx, item in enumerate(raw_layers):
+            dst = self._layers[layer_idx]
+            kind = item[0]
+            if kind == "kda" and isinstance(dst, KimiKdaLayerState):
+                dst.recurrent_state[row : row + 1].copy_(item[1])
+                dst.conv_q[row : row + 1].copy_(item[2])
+                dst.conv_k[row : row + 1].copy_(item[3])
+                dst.conv_v[row : row + 1].copy_(item[4])
+            elif kind == "mla" and isinstance(dst, KimiMlaLayerState):
+                kv_snap: torch.Tensor = item[1]
+                span = kv_snap.shape[1]
+                dst.kv[row : row + 1, :span].copy_(kv_snap)
+                if dst.index_k is not None and item[2] is not None:
+                    idx_snap: torch.Tensor = item[2]
+                    dst.index_k[row : row + 1, :span].copy_(idx_snap)
+            else:
+                raise ValueError(
+                    f"layer {layer_idx}: snapshot kind {kind!r} mismatches KimiStateCache"
+                )
+        pos = snapshot["position"]
+        assert isinstance(pos, int)
+        self.start_pos = pos
