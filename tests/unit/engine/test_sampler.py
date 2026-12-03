@@ -158,6 +158,72 @@ def test_batch_needs_one_params_per_row() -> None:
         sample_batch(torch.zeros(10), [SamplingParams()])
 
 
+def test_invalid_empty_stop_sequence_raises() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        SamplingParams(stop=("ok", ""))
+
+
+def test_logits_processor_masks_greedy_and_does_not_mutate_input() -> None:
+    def ban_index_one(generated_ids: object, logits: torch.Tensor) -> torch.Tensor:
+        del generated_ids
+        logits[1] = float("-inf")
+        return logits
+
+    raw = torch.tensor([1.0, 9.0, 4.0, 2.0])
+    before = raw.clone()
+    params = SamplingParams(temperature=0.0, logits_processors=(ban_index_one,))
+    assert sample(raw, params) == 2
+    assert torch.equal(raw, before)
+
+
+def test_logits_processor_receives_generated_ids_and_chains_in_order() -> None:
+    seen: list[list[int]] = []
+
+    def force_by_step(generated_ids: object, logits: torch.Tensor) -> torch.Tensor:
+        ids = list(generated_ids)  # type: ignore[call-overload]
+        seen.append(ids)
+        logits.fill_(float("-inf"))
+        logits[len(ids) % logits.shape[0]] = 0.0
+        return logits
+
+    def boost_three(generated_ids: object, logits: torch.Tensor) -> torch.Tensor:
+        del generated_ids
+        logits[3] = 5.0
+        return logits
+
+    params = SamplingParams(temperature=0.0, logits_processors=(force_by_step, boost_three))
+    assert sample(torch.zeros(4), params, generated_ids=[1, 2]) == 3
+    assert seen == [[1, 2]]
+
+
+def test_sample_batch_applies_per_row_logits_processors() -> None:
+    def force_token(target: int):
+        def _proc(generated_ids: object, logits: torch.Tensor) -> torch.Tensor:
+            del generated_ids
+            logits.fill_(float("-inf"))
+            logits[target] = 1.0
+            return logits
+
+        return _proc
+
+    logits = torch.tensor([[5.0, 1.0, 0.0, 0.0], [5.0, 1.0, 0.0, 0.0]])
+    params = [
+        SamplingParams(temperature=0.0, logits_processors=(force_token(2),)),
+        SamplingParams(temperature=0.0),
+    ]
+    assert sample_batch(logits, params, generated_ids=[[7], []]) == [2, 0]
+
+
+def test_logits_processor_shape_mismatch_raises() -> None:
+    def bad_proc(generated_ids: object, logits: torch.Tensor) -> torch.Tensor:
+        del generated_ids
+        return logits[:2]
+
+    params = SamplingParams(logits_processors=(bad_proc,))
+    with pytest.raises(ValueError, match="changed shape"):
+        sample(torch.zeros(4), params)
+
+
 @pytest.mark.requires_cuda
 def test_sample_tokens_does_not_sync_with_the_host() -> None:
     torch.manual_seed(0)

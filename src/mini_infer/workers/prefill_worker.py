@@ -58,7 +58,10 @@ class PrefillWorker:
           - The request's `sampling_params` and `max_tokens` propagate to the
             handoff; the decode worker uses them.
         """
-        prompt_token_ids = self._runner.tokenizer.encode(request.prompt)
+        if request.prompt_token_ids is not None:
+            prompt_token_ids = list(request.prompt_token_ids)
+        else:
+            prompt_token_ids = self._runner.tokenizer.encode(request.prompt)
         if not prompt_token_ids:
             raise ValueError("PrefillWorker received an empty prompt")
 
@@ -130,7 +133,10 @@ class PrefillWorker:
 
         per_request_token_ids: list[list[int]] = []
         for request in requests:
-            token_ids = tokenizer.encode(request.prompt)
+            if request.prompt_token_ids is not None:
+                token_ids = list(request.prompt_token_ids)
+            else:
+                token_ids = tokenizer.encode(request.prompt)
             if not token_ids:
                 raise ValueError(
                     f"PrefillWorker.prefill_batch received an empty prompt in batch slot "

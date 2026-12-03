@@ -67,6 +67,55 @@ def test_encode_chat_refuses_without_a_template() -> None:
     assert not tok.has_chat_template()
     with pytest.raises(ValueError, match="no chat_template"):
         tok.encode_chat("hello")
+    with pytest.raises(ValueError, match="no chat_template"):
+        tok.encode_messages([{"role": "user", "content": "hello"}])
+
+
+class _FakeTemplateTokenizer:
+    chat_template = "fake"
+    eos_token_id = 0
+
+    def __init__(self) -> None:
+        self.last_messages: list[dict[str, str]] | None = None
+        self.last_kwargs: dict[str, object] | None = None
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool,
+        add_generation_prompt: bool,
+        **kwargs: object,
+    ) -> object:
+        self.last_messages = messages
+        self.last_kwargs = {
+            "tokenize": tokenize,
+            "add_generation_prompt": add_generation_prompt,
+            **kwargs,
+        }
+        if not tokenize:
+            return "\n".join(f"{m['role']}:{m['content']}" for m in messages) + "\nassistant:"
+        return {"input_ids": [10, 20, len(messages)]}
+
+
+def test_encode_and_render_messages_multi_turn() -> None:
+    fake = _FakeTemplateTokenizer()
+    tok = Tokenizer(fake)  # type: ignore[arg-type]
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "hi"},
+    ]
+    ids = tok.encode_messages(messages, enable_thinking=False)
+    assert ids == [10, 20, 2]
+    assert fake.last_messages == messages
+    assert fake.last_kwargs == {
+        "tokenize": True,
+        "add_generation_prompt": True,
+        "enable_thinking": False,
+    }
+    rendered = tok.render_messages(messages)
+    assert rendered == "system:be brief\nuser:hi\nassistant:"
+    assert fake.last_kwargs == {"tokenize": False, "add_generation_prompt": True}
 
 
 @pytest.mark.requires_model

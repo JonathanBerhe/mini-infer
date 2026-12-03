@@ -72,7 +72,8 @@ from mini_infer.engine.dspark.spec import (
 )
 from mini_infer.engine.model_runner import ModelRunner
 from mini_infer.engine.sampler import sample, sample_batch, sample_tokens
-from mini_infer.engine.tokenizer import TextStream
+from mini_infer.engine.stop_sequences import StopSequenceMatcher
+from mini_infer.engine.tokenizer import TextStream, Tokenizer
 from mini_infer.exceptions import EngineNotRunningError, OutOfMemoryError
 from mini_infer.scheduler.request_state import (
     FinishReason,
@@ -226,6 +227,11 @@ class ContinuousScheduler:
         self._trace_out = trace_out
         self._trace_events: list[dict[str, object]] | None = [] if trace_out is not None else None
         self._trace_t0: float | None = None
+
+    @property
+    def tokenizer(self) -> Tokenizer:
+        """Return the tokenizer of the underlying runner."""
+        return self._runner.tokenizer
 
     @property
     def is_running(self) -> bool:
@@ -522,6 +528,7 @@ class ContinuousScheduler:
                 req.state != RequestState.DECODING
                 or req.spec is not None
                 or req.pending_decode_tokens is not None
+                or bool(req.request.sampling_params.logits_processors)
                 or deferred.row_of(req) is None
             ):
                 return False
@@ -588,7 +595,9 @@ class ContinuousScheduler:
         decoders = [
             (index, req)
             for index, req in enumerate(alive)
-            if req.state == RequestState.DECODING and req.spec is None
+            if req.state == RequestState.DECODING
+            and req.spec is None
+            and not req.request.sampling_params.logits_processors
         ]
         if not decoders:
             return None
@@ -672,7 +681,13 @@ class ContinuousScheduler:
                 self._running.append(running)
                 continue
 
-            running.prompt_token_ids = self._runner.tokenizer.encode(running.request.prompt)
+            if running.request.prompt_token_ids is not None:
+                running.prompt_token_ids = list(running.request.prompt_token_ids)
+            else:
+                running.prompt_token_ids = self._runner.tokenizer.encode(running.request.prompt)
+
+            if running.request.sampling_params.stop:
+                running.stop_matcher = StopSequenceMatcher(running.request.sampling_params.stop)
 
             # An empty prompt fails an assertion in `_packed_forward`, which kills
             # the engine thread. Finish it here with no output, as
@@ -760,11 +775,13 @@ class ContinuousScheduler:
         if self._dspark is None:
             return None
         params = running.request.sampling_params
-        if params.top_k > 0 or params.top_p < 1.0:
+        if params.top_k > 0 or params.top_p < 1.0 or params.logits_processors:
             logger.info(
-                "request not speculating: top_k=%d top_p=%.3f need the plain sampling path",
+                "request not speculating: top_k=%d top_p=%.3f logits_processors=%d "
+                "need the plain sampling path",
                 params.top_k,
                 params.top_p,
+                len(params.logits_processors),
             )
             return None
         if len(running.prompt_token_ids) > self._dspark.max_spec_prompt_tokens:
@@ -809,7 +826,15 @@ class ContinuousScheduler:
         to_sample = [r for r in fresh if id(r) not in next_tokens]
         if to_sample:
             logits = torch.stack([self._fresh_logits(r) for r in to_sample])
-            tokens = sample_batch(logits, [r.request.sampling_params for r in to_sample])
+            params = [r.request.sampling_params for r in to_sample]
+            if any(p.logits_processors for p in params):
+                tokens = sample_batch(
+                    logits,
+                    params,
+                    generated_ids=[r.tokens_generated for r in to_sample],
+                )
+            else:
+                tokens = sample_batch(logits, params)
             next_tokens.update({id(r): token for r, token in zip(to_sample, tokens, strict=True)})
         for req in decoders:
             if req.pending_decode_tokens is not None:
@@ -822,7 +847,7 @@ class ContinuousScheduler:
         return sampled
 
     def _consume_token(self, req: RunningRequest, next_token: int) -> bool:
-        """Emit a sampled token, or finish the request on EOS or `max_tokens`.
+        """Emit a sampled token, or finish the request on EOS, stop string, or `max_tokens`.
 
         Returns True when the request keeps decoding.
         """
@@ -830,7 +855,9 @@ class ContinuousScheduler:
             self._finish(req, "stop")
             return False
         req.tokens_generated.append(next_token)
-        self._emit_new_text(req, 1)
+        if self._emit_new_text(req, 1):
+            self._finish(req, "stop")
+            return False
         if len(req.tokens_generated) >= req.request.max_tokens:
             self._finish(req, "length")
             return False
@@ -841,20 +868,22 @@ class ContinuousScheduler:
         assert req.last_logits is not None, "a decoder without pending tokens has logits"
         return req.last_logits
 
-    def _emit_new_text(self, req: RunningRequest, num_tokens: int) -> None:
+    def _emit_new_text(self, req: RunningRequest, num_tokens: int) -> bool:
         """Emit the text of the last `num_tokens` ids of `req` as ONE step.
 
-        The request's `TextStream` decodes the new ids with a short window of
-        the ids before them, so the cost of a step does not grow with the
-        output. A tokenizer without a streaming backend re-decodes all the ids
-        and the step carries the new suffix.
+        Returns True when a configured stop sequence matches the output.
         """
         stream = req.text_stream
         if stream is None:
             stream = req.text_stream = self._text_stream()
         delta = stream.push(req.tokens_generated[-num_tokens:])
         req.last_text = stream.text
+        if req.stop_matcher is not None:
+            safe_delta, stopped = req.stop_matcher.push(delta)
+            self._emit(req, GenerationStep(text=safe_delta, num_tokens=num_tokens))
+            return stopped
         self._emit(req, GenerationStep(text=delta, num_tokens=num_tokens))
+        return False
 
     def _text_stream(self) -> TextStream:
         """A fresh `TextStream` of the runner's tokenizer, or of its plain `decode`."""
@@ -896,12 +925,18 @@ class ContinuousScheduler:
                 spec.context_parts.clear()
 
                 assert req.last_logits is not None
-                anchor = sample(req.last_logits, req.request.sampling_params)
+                anchor = sample(
+                    req.last_logits,
+                    req.request.sampling_params,
+                    generated_ids=req.tokens_generated,
+                )
                 if anchor == tokenizer.eos_token_id:
                     self._finish(req, "stop")
                     continue
                 req.tokens_generated.append(anchor)
-                self._emit_new_text(req, 1)
+                if self._emit_new_text(req, 1):
+                    self._finish(req, "stop")
+                    continue
                 if len(req.tokens_generated) >= req.request.max_tokens:
                     self._finish(req, "length")
                     continue
@@ -1129,11 +1164,12 @@ class ContinuousScheduler:
                     hit_eos = True
                     break
                 emitted.append(tok)
+            hit_stop = False
             if emitted:
                 req.tokens_generated.extend(emitted)
-                self._emit_new_text(req, len(emitted))
+                hit_stop = self._emit_new_text(req, len(emitted))
 
-            if hit_eos:
+            if hit_stop or hit_eos:
                 self._finish(req, "stop")
                 continue
             if len(req.tokens_generated) >= req.request.max_tokens:
@@ -1198,6 +1234,10 @@ class ContinuousScheduler:
         Summarize speculator stats before the reap drops `spec` and before the
         terminal-step put, which publishes the summary to the API thread.
         """
+        if req.stop_matcher is not None:
+            remainder = req.stop_matcher.flush()
+            if remainder:
+                self._emit(req, GenerationStep(text=remainder, num_tokens=0))
         if req.spec is not None:
             assert self._dspark is not None
             req.spec_summary = req.spec.stats.summary(self._dspark.block_size)

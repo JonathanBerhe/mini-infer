@@ -54,6 +54,7 @@ class _SlotState:
 
     handoff: KVHandoff
     last_token: int
+    generated_ids: list[int] = dataclasses.field(default_factory=list)
 
 
 class DecodeSession:
@@ -119,6 +120,7 @@ class DecodeSession:
         self._slots[slot_id] = _SlotState(
             handoff=handoff,
             last_token=handoff.first_sampled_token_id,
+            generated_ids=[handoff.first_sampled_token_id],
         )
         self._materialize_handoff_into_last_slot(handoff)
         return slot_id
@@ -139,8 +141,13 @@ class DecodeSession:
         out: dict[int, int] = {}
         for batch_idx, slot_id in enumerate(self._ordered):
             state = self._slots[slot_id]
-            next_token = sample(logits_list[batch_idx], state.handoff.sampling_params)
+            next_token = sample(
+                logits_list[batch_idx],
+                state.handoff.sampling_params,
+                generated_ids=state.generated_ids,
+            )
             state.last_token = next_token
+            state.generated_ids.append(next_token)
             out[slot_id] = next_token
         return out
 
