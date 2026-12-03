@@ -21,6 +21,10 @@ from mini_infer.distributed.comm import (
     barrier,
     broadcast,
 )
+from mini_infer.distributed.context_parallel import (
+    ring_attention_prefill,
+    simulate_ring_attention_prefill,
+)
 from mini_infer.distributed.embedding import VocabParallelEmbedding
 from mini_infer.distributed.expert_parallel import (
     DispatchedTokens,
@@ -75,7 +79,9 @@ __all__ = [
     "load_safetensors_streaming_with_tp",
     "load_state_dict_with_tp",
     "pad_dp_hidden_states",
+    "ring_attention_prefill",
     "simulate_ep_moe",
+    "simulate_ring_attention_prefill",
     "sync_dp_token_counts",
     "unpad_dp_hidden_states",
 ]
