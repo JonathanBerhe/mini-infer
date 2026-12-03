@@ -248,14 +248,13 @@ class MiniMaxM3Indexer(nn.Module):
         # Append this step's index-K (packed (total_q, 1, d)); read back full history.
         idx_k_packed = idx_k[0].transpose(0, 1).contiguous()  # (total_q, 1, d)
         past_key_values.append_stream_packed(idx_k_packed, cu_seqlens_q, layer_idx, stream_name)
-        idx_k_full, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(
+        idx_k_full, _cu_seqlens_k, _ = past_key_values.materialize_packed_stream(
             layer_idx, stream_name
         )  # (total_k, 1, d)
 
-        # One host sync each (vs per-request int() casts in the loop; the
-        # cu tensors live on the pool device during decode).
-        cu_q = cu_seqlens_q.tolist()
-        cu_k = cu_seqlens_k.tolist()
+        # Reuse the host boundary lists cached on `past_key_values` for this step.
+        cu_q = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
+        cu_k = past_key_values.cu_seqlens_k_list()
         selections: list[tuple[torch.Tensor, int]] = []
         for r in range(len(cu_q) - 1):
             q_s, q_e = cu_q[r], cu_q[r + 1]

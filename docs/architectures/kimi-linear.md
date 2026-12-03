@@ -459,15 +459,14 @@ git worktree, symlink it from the main checkout, or run the clone script.
 
 ## What is still open
 
-- The real 48B-A3B checkpoint never ran. That gate is still open
-  ([ADR-026](../decisions/ADR-026-kimi-linear-kda-port.md)).
+- The 48B-A3B checkpoint ran end to end on one B200 with fused Triton KDA
+  kernels and decode CUDA graphs (126.1 ms TTFT, 132.7 tok/s decode, 571 tok/s
+  at 16 concurrent requests). See
+  [2026-12-03-model-metrics.md](../benchmarks/2026-12-03-model-metrics.md).
 - Single rank only. Tensor parallelism needs the KDA conv channels and the
   per-head state split across ranks.
 - No prefix sharing across requests. That needs a snapshot of the KDA state.
 - The MLA history is a dense buffer per request, not paged.
-- The KDA math runs as plain PyTorch loops, with no fused kernel. The MLA
-  layer reads `row_starts` on the host (L363, L368, L384), so the decode
-  step does not run under a CUDA graph.
 - The grouped MoE path runs only on Hopper and newer GPUs with bf16
   activations. Other devices loop over the experts that got tokens.
 - The Kimi K3 delta (SiTU, gated MLA, AttnRes, latent MoE, MXFP4 experts)

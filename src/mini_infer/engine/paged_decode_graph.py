@@ -51,16 +51,20 @@ def paged_decode_graph_blocker(
     # backend, which reads the step lengths on the host and cannot replay.
     if effective_attention_backend("flashinfer", device, block_pool.kv_quant) != "flashinfer":
         return f"the {name} needs FlashInfer, which this process cannot import"
-    if block_pool.kv_quant is not None:
-        return f"the {name} writes the uncompressed KV pool only"
-    if any(spec != "full" for spec in block_pool.layer_attention):
-        return f"the {name} plans one attention call per step, so every layer must be full"
-    shapes = {
-        (block_pool.num_kv_heads_for_layer(i), block_pool.head_dim_for_layer(i))
-        for i in range(block_pool.num_layers)
-    }
-    if len(shapes) != 1:
-        return f"the {name} needs the same KV head count and head size in every layer"
+    if block_pool.kv_quant not in (None, "fp8"):
+        return f"the {name} writes uncompressed or fp8 KV pools only"
+    from mini_infer.cache.wide_head_attention import supports_wide_head_attention
+
+    for i in range(block_pool.num_layers):
+        head_dim = block_pool.head_dim_for_layer(i)
+        if head_dim > 256 and (
+            block_pool.kv_quant is not None
+            or not supports_wide_head_attention(device, head_dim, block_pool.block_size)
+        ):
+            return (
+                f"the {name} needs an uncompressed pool and wide-head Triton support "
+                f"for head_dim={head_dim}"
+            )
     return None
 
 
@@ -96,6 +100,7 @@ class PagedDecodeGraph:
         self._inputs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._inputs_copied: dict[int, Any] = {}
         self._graphs: dict[int, Any] = {}
+        self._memory_pool: Any = None
         self._logits: dict[int, torch.Tensor] = {}
         for batch in self._buckets:
             self._capture(batch)
@@ -218,8 +223,10 @@ class PagedDecodeGraph:
             cache.begin_static_decode(step, active=0)
             try:
                 plan_static_step(cache, self._device)
-                with torch.cuda.graph(graph):
+                with torch.cuda.graph(graph, pool=self._memory_pool):
                     self._logits[batch] = self._forward(batch, cache)
             finally:
                 cache.end_static_step(publish=False)
+        if self._memory_pool is None:
+            self._memory_pool = graph.pool()
         self._graphs[batch] = graph

@@ -56,9 +56,13 @@ fp32, and the state is cached in fp32.
 
 `ssd_chunked` evaluates the same recurrence in chunks of 128 tokens: inside
 a chunk the output is a masked product of C against B, and only one state per
-chunk is carried forward. `ssd_recurrent` steps one token at a time and is
-the decode path. `tests/unit/models/nemotron_h/test_mamba2_block.py` pins them to each other,
-including carried states and partial last chunks.
+chunk is carried forward. On CUDA, `mamba2_prefill_kernel.py` accelerates
+`ssd_chunked` with Triton decay matrices, a Triton chunk state scan, and
+tensor-core matmuls. `ssd_recurrent` steps one token at a time and is the
+decode path. On CUDA, `mamba2_decode_kernel.py` fuses the decode step into
+three Triton kernels (1.75x faster B=1 graph decode on H100, 9.52 ms to
+5.43 ms, max diff 0.0). `tests/unit/models/nemotron_h/test_mamba2_block.py`
+pins them to each other, including carried states and partial last chunks.
 
 ## MoE
 
@@ -125,8 +129,7 @@ drops the `mtp.` layer.
 ## What is still open
 
 - Tensor parallelism: the Mamba heads, the conv channels and the experts
-  would need sharding.
-- A fused Mamba-2 decode kernel, like the Gated DeltaNet one of ADR-034.
+  need sharding.
 - A layer-by-layer MoE routing comparison against the reference on the
   real 30B-A3B weights.
 - The vision towers of Bolt and Super-VL, and the multi-token-prediction

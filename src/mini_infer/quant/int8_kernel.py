@@ -57,8 +57,13 @@ _FUSED_DISABLED_FOR_BENCH = False
 
 # The split-K kernel serves up to this many rows; `tl.dot` pads them to 16, 32 or 64.
 _DECODE_ROWS = 64
+# Medium batches up to this many rows use the 2D tiled W8A16 kernel without HBM dequant.
+_TILED_MAX_ROWS = 512
 # The split-K path aims at this many programs, about four per SM of an H100.
 _DECODE_TARGET_PROGRAMS = 512
+_TRITON_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
+_ORIG_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+_DEVICE_CAP_CACHE: dict[int, tuple[int, int]] = {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,13 +102,26 @@ _DECODE_TILE: DecodeTile | None = None
 _counters: dict[tuple[int, torch.device, int], torch.Tensor] = {}
 
 
+def _cached_device_capability(device: torch.device | str) -> tuple[int, int]:
+    """Return `(major, minor)` using a per-device cache when not monkeypatched."""
+    if torch.cuda.get_device_capability is not _ORIG_GET_DEVICE_CAPABILITY:
+        return torch.cuda.get_device_capability(device)
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cap = _DEVICE_CAP_CACHE.get(idx)
+    if cap is None:
+        cap = _ORIG_GET_DEVICE_CAPABILITY(idx)
+        _DEVICE_CAP_CACHE[idx] = cap
+    return cap
+
+
 def decode_tile_for(device: torch.device | str, k_dim: int) -> DecodeTile:
     """The tile for this GPU and this K: Blackwell gets its own, every other device the H100's."""
     if _DECODE_TILE is not None:
         return _DECODE_TILE
     long_k = k_dim >= _LONG_K
     if is_cuda_device(device) and torch.cuda.is_available():
-        major, _ = torch.cuda.get_device_capability(device)
+        major, _ = _cached_device_capability(device)
         if major >= 10:
             return _BLACKWELL_LONG_K_TILE if long_k else _BLACKWELL_TILE
     return _HOPPER_LONG_K_TILE if long_k else _HOPPER_TILE
@@ -186,16 +204,12 @@ if _TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        IS_SPLIT_K: tl.constexpr,
     ) -> None:
-        """One program per (n-tile, K split); the last split of a tile finishes it.
+        """One program per (n-tile, K split). Uses operand-A weight dequantization.
 
-        Each program keeps one `(BLOCK_M, BLOCK_N)` accumulator over its
-        slice of K and stores it to `part[split, m, n]`. Rows at or past `M`
-        load a real row again (`% M`) and are dropped at the store, as are
-        columns past `N`. Then it adds one to the counter of its n-tile. The
-        program that sees `SPLIT_K - 1` arrivals before its own sums the
-        splits of the tile in split order, applies the scale and the bias,
-        stores the cast result and puts the counter back to zero.
+        When `IS_SPLIT_K=False` (split == 1), stores directly to `out_ptr` without
+        a partial buffer or atomic counter.
         """
         pid_n = tl.program_id(0)
         pid_s = tl.program_id(1)
@@ -204,27 +218,38 @@ if _TRITON_AVAILABLE:
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         offs_wn = offs_n % N
         offs_k = pid_s * K_PER_SPLIT + tl.arange(0, BLOCK_K)
-        x_ptrs = x_ptr + (offs_xm[:, None] * stride_xm + offs_k[None, :] * stride_xk)
-        w_ptrs = w_ptr + (offs_k[:, None] * stride_wk + offs_wn[None, :] * stride_wn)
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        # Load weights as (BLOCK_N, BLOCK_K) for coalesced K reads and operand-A dequant.
+        w_ptrs = w_ptr + (offs_wn[:, None] * stride_wn + offs_k[None, :] * stride_wk)
+        x_ptrs = x_ptr + (offs_k[:, None] * stride_xk + offs_xm[None, :] * stride_xm)
+        accumulator = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
         for _ in range(0, K_PER_SPLIT, BLOCK_K):
-            x_chunk = tl.load(x_ptrs)
             w_int8 = tl.load(w_ptrs)
-            accumulator = tl.dot(x_chunk, w_int8.to(x_chunk.dtype), accumulator)
-            x_ptrs += BLOCK_K * stride_xk
+            x_chunk = tl.load(x_ptrs)
+            accumulator = tl.dot(w_int8.to(x_chunk.dtype), x_chunk, accumulator)
             w_ptrs += BLOCK_K * stride_wk
-        tile_offs = offs_m[:, None] * stride_pm + offs_n[None, :] * stride_pn
-        tile_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+            x_ptrs += BLOCK_K * stride_xk
+        n_mask = offs_n < N
+        tile_mask = n_mask[:, None] & (offs_m[None, :] < M)
+        if not IS_SPLIT_K:
+            scales = tl.load(scales_ptr + offs_n, mask=n_mask, other=0.0)
+            total = accumulator * scales.to(tl.float32)[:, None]
+            if HAS_BIAS:
+                bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0)
+                total = total + bias.to(tl.float32)[:, None]
+            tl.store(
+                out_ptr + offs_m[None, :] * stride_om + offs_n[:, None] * stride_on,
+                total.to(out_ptr.dtype.element_ty),
+                mask=tile_mask,
+            )
+            return
+        tile_offs = offs_m[None, :] * stride_pm + offs_n[:, None] * stride_pn
         tl.store(part_ptr + pid_s * stride_ps + tile_offs, accumulator, mask=tile_mask)
-        # Every thread's partial is stored before one thread announces the
-        # arrival; the release of the atomic makes the stores visible to the
-        # program that acquires the final count.
+        # Every thread's partial is stored before one thread announces arrival.
         tl.debug_barrier()
         ticket = tl.atomic_add(counter_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
         if ticket == SPLIT_K - 1:
             tl.debug_barrier()
-            n_mask = offs_n < N
-            total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            total = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
             for split in range(0, SPLIT_K):
                 # The partials of the other programs sit in L2, so read past L1.
                 total += tl.load(
@@ -234,16 +259,67 @@ if _TRITON_AVAILABLE:
                     cache_modifier=".cg",
                 )
             scales = tl.load(scales_ptr + offs_n, mask=n_mask, other=0.0)
-            total = total * scales.to(tl.float32)[None, :]
+            total = total * scales.to(tl.float32)[:, None]
             if HAS_BIAS:
                 bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0)
-                total = total + bias.to(tl.float32)[None, :]
+                total = total + bias.to(tl.float32)[:, None]
             tl.store(
-                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + offs_m[None, :] * stride_om + offs_n[:, None] * stride_on,
                 total.to(out_ptr.dtype.element_ty),
                 mask=tile_mask,
             )
             tl.store(counter_ptr + pid_n, 0)
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _w8a16_tiled_kernel(  # type: ignore[no-untyped-def]
+        x_ptr,
+        w_ptr,
+        scales_ptr,
+        bias_ptr,
+        out_ptr,
+        M,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_on,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+    ) -> None:
+        """2D tiled W8A16 GEMM for medium batches without materializing bf16 weights."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_xm = tl.minimum(offs_m, M - 1)
+        offs_wn = tl.minimum(offs_n, N - 1)
+        offs_k = tl.arange(0, BLOCK_K)
+        w_ptrs = w_ptr + (offs_wn[:, None] * stride_wn + offs_k[None, :] * stride_wk)
+        x_ptrs = x_ptr + (offs_k[:, None] * stride_xk + offs_xm[None, :] * stride_xm)
+        accumulator = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
+        for _ in range(0, K, BLOCK_K):
+            w_int8 = tl.load(w_ptrs)
+            x_chunk = tl.load(x_ptrs)
+            accumulator = tl.dot(w_int8.to(x_chunk.dtype), x_chunk, accumulator)
+            w_ptrs += BLOCK_K * stride_wk
+            x_ptrs += BLOCK_K * stride_xk
+        n_mask = offs_n < N
+        tile_mask = n_mask[:, None] & (offs_m[None, :] < M)
+        scales = tl.load(scales_ptr + offs_n, mask=n_mask, other=0.0)
+        total = accumulator * scales.to(tl.float32)[:, None]
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0)
+            total = total + bias.to(tl.float32)[:, None]
+        tl.store(
+            out_ptr + offs_m[None, :] * stride_om + offs_n[:, None] * stride_on,
+            total.to(out_ptr.dtype.element_ty),
+            mask=tile_mask,
+        )
 
 
 def fused_w8a16_linear(
@@ -271,7 +347,7 @@ def fused_w8a16_linear(
     """
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton not available; cannot run fused W8A16 kernel")
-    if os.environ.get("TRITON_INTERPRET") != "1":
+    if not _TRITON_INTERPRET:
         require_cuda_device(x.device, "fused_w8a16_linear")
     if weight.dtype != torch.int8:
         raise ValueError(f"weight must be int8, got {weight.dtype}")
@@ -288,7 +364,7 @@ def fused_w8a16_linear(
     n_dim = weight.shape[0]
 
     tile = decode_tile_for(x.device, k_dim)
-    if m_dim > _DECODE_ROWS or k_dim % tile.block_k != 0:
+    if m_dim > _TILED_MAX_ROWS or k_dim % tile.block_k != 0:
         w_dq = weight.to(x.dtype) * scales.to(x.dtype).unsqueeze(1)
         bias_dq = bias.to(x.dtype) if bias is not None else None
         return torch.nn.functional.linear(x, w_dq, bias_dq)
@@ -299,14 +375,53 @@ def fused_w8a16_linear(
         bias_x: torch.Tensor = bias.to(x.dtype).contiguous()
         has_bias = True
     else:
-        # Triton needs a real pointer even when HAS_BIAS=False; the tl.load
-        # in the kernel is dead code under the constexpr branch, so the
-        # scales stand in and no call allocates a dummy.
         bias_x = scales_x
         has_bias = False
     out = torch.empty((m_dim, n_dim), dtype=x.dtype, device=x.device)
-    _decode_split_k(x_2d, weight, scales_x, bias_x, has_bias, out, tile)
+    if m_dim <= _DECODE_ROWS:
+        _decode_split_k(x_2d, weight, scales_x, bias_x, has_bias, out, tile)
+    else:
+        _tiled_w8a16(x_2d, weight, scales_x, bias_x, has_bias, out, tile)
     return out.reshape(*orig_shape[:-1], n_dim)
+
+
+def _tiled_w8a16(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    bias: torch.Tensor,
+    has_bias: bool,
+    out: torch.Tensor,
+    tile: DecodeTile,
+) -> None:
+    """2D tiled W8A16 GEMM for medium batches (`64 < M <= 512`)."""
+    m_dim, k_dim = x_2d.shape
+    n_dim = weight.shape[0]
+    block_m = 64
+    block_n = 128
+    grid = (triton.cdiv(m_dim, block_m), triton.cdiv(n_dim, block_n))
+    _w8a16_tiled_kernel[grid](
+        x_2d,
+        weight,
+        scales,
+        bias,
+        out,
+        m_dim,
+        n_dim,
+        k_dim,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=tile.block_k,
+        HAS_BIAS=has_bias,
+        num_warps=4,
+        num_stages=tile.num_stages,
+    )
 
 
 def _decode_split_k(
@@ -325,7 +440,15 @@ def _decode_split_k(
     split = tile.split_k if tile.split_k > 0 else split_k_for(k_dim, tile.block_k, n_tiles)
     if k_dim % (split * tile.block_k) != 0:
         raise ValueError(f"K={k_dim} is not divisible by split {split} x block {tile.block_k}")
-    part = torch.empty((split, m_dim, n_dim), dtype=torch.float32, device=x_2d.device)
+    is_split_k = split > 1
+    if is_split_k:
+        part = torch.empty((split, m_dim, n_dim), dtype=torch.float32, device=x_2d.device)
+        counters = tile_counters(weight, n_tiles)
+        stride_ps, stride_pm, stride_pn = part.stride(0), part.stride(1), part.stride(2)
+    else:
+        part = out
+        counters = out
+        stride_ps, stride_pm, stride_pn = 0, 0, 0
     _w8a16_splitk_kernel[(n_tiles, split)](
         x_2d,
         weight,
@@ -333,7 +456,7 @@ def _decode_split_k(
         scales,
         bias,
         out,
-        tile_counters(weight, n_tiles),
+        counters,
         m_dim,
         n_dim,
         k_dim // split,
@@ -342,15 +465,16 @@ def _decode_split_k(
         x_2d.stride(1),
         weight.stride(0),
         weight.stride(1),
-        part.stride(0),
-        part.stride(1),
-        part.stride(2),
+        stride_ps,
+        stride_pm,
+        stride_pn,
         out.stride(0),
         out.stride(1),
         BLOCK_M=block_m_for(m_dim),
         BLOCK_N=tile.block_n,
         BLOCK_K=tile.block_k,
         HAS_BIAS=has_bias,
+        IS_SPLIT_K=is_split_k,
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
     )

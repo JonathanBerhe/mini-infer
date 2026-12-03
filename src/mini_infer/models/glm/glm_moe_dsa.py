@@ -179,7 +179,7 @@ class _GlmMoeDsaDecoderLayer(nn.Module):
 
     def __init__(self, cfg: GlmMoeDsaConfig, layer_idx: int) -> None:
         super().__init__()
-        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         # "shared" layers carry no indexer parameters at all (HF sets
         # `indexer = None` on them); they reuse the previous full layer's
         # selection. Instantiating one anyway would break weight loading.
@@ -210,7 +210,7 @@ class _GlmMoeDsaDecoderLayer(nn.Module):
             softmax_scale=cfg.attention_softmax_scale(),
             indexer=indexer,
         )
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         if cfg.is_moe_layer(layer_idx):
             self.mlp: nn.Module = GlmMoeFFN(
                 hidden_size=cfg.hidden_size,
@@ -244,6 +244,7 @@ class _GlmMoeDsaDecoderLayer(nn.Module):
         x = self.input_layernorm(hidden_states)
         # DSA selection: a "shared" layer reuses the prior "full" layer's
         # top-k (it has no indexer of its own); a "full" layer computes it here.
+        q_latent: torch.Tensor | None = None
         if self.skip_topk:
             if prev_topk is None:
                 raise ValueError(
@@ -252,10 +253,20 @@ class _GlmMoeDsaDecoderLayer(nn.Module):
                 )
             topk = prev_topk
         else:
+            assert self.self_attn.q_a_proj is not None
+            assert self.self_attn.q_a_layernorm is not None
+            q_latent = self.self_attn.q_a_layernorm(self.self_attn.q_a_proj(x))
             topk = self.self_attn.compute_dsa_topk(
-                x, position_embeddings, past_key_values, cu_seqlens_q
+                x, position_embeddings, past_key_values, cu_seqlens_q, q_latent=q_latent
             )
-        x = self.self_attn(x, position_embeddings, past_key_values, cu_seqlens_q, dsa_topk=topk)
+        x = self.self_attn(
+            x,
+            position_embeddings,
+            past_key_values,
+            cu_seqlens_q,
+            dsa_topk=topk,
+            q_latent=q_latent,
+        )
         hidden_states = residual + x
 
         residual = hidden_states
@@ -276,7 +287,7 @@ class _GlmMoeDsaInnerModel(nn.Module):
         self.layers = nn.ModuleList(
             [_GlmMoeDsaDecoderLayer(cfg, layer_idx) for layer_idx in range(cfg.num_hidden_layers)]
         )
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
 
 
 # Shared-expert rename: HF `mlp.shared_experts.{gate,up,down}_proj` → our
@@ -329,6 +340,8 @@ class GlmMoeDsaForCausalLM(BaseCausalLM):
         position_ids: torch.Tensor,
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        logits_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.model.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(x, position_ids)
@@ -336,6 +349,8 @@ class GlmMoeDsaForCausalLM(BaseCausalLM):
         prev_topk: list[torch.Tensor] | None = None
         for layer in self.model.layers:
             x, prev_topk = layer(x, (cos, sin), past_key_values, cu_seqlens_q, prev_topk)
+        if logits_rows is not None:
+            x = x.index_select(1, logits_rows)
         x = self.model.norm(x)
         logits: torch.Tensor = self.lm_head(x)
         return logits

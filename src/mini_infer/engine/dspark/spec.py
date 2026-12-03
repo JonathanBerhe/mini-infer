@@ -194,10 +194,8 @@ def propose_block(
     cfg = drafter.cfg
     block_size = cfg.block_size
     device = context.device
-    draft_input_ids = torch.full(
-        (1, block_size), cfg.mask_token_id, dtype=torch.long, device=device
-    )
-    draft_input_ids[0, 0] = anchor
+    draft_ids_list = [anchor] + [cfg.mask_token_id] * (block_size - 1)
+    draft_input_ids = torch.tensor([draft_ids_list], dtype=torch.long, device=device)
 
     # One span of positions, ctx_len + block_size long: the injected context, then the
     # block. RoPE rotates keys over all of it and queries over the tail (ADR-027 point 4).
@@ -205,6 +203,7 @@ def propose_block(
     position_ids = torch.arange(
         cache_len, start + block_size, device=device, dtype=torch.long
     ).unsqueeze(0)
+    greedy = temperature < 1e-5
 
     with torch.inference_mode():
         block_hidden = drafter.forward_backbone(
@@ -221,8 +220,14 @@ def propose_block(
             base_logits,
             first_prev_token_ids=draft_input_ids[:, 0],
             temperature=temperature,
+            need_logits=not greedy,
         )
-        draft_probs = logits_to_probs(corrected_logits, temperature)
+        # Greedy verification compares argmax values directly and never reads `draft_probs`.
+        draft_probs = (
+            torch.empty((1, 0, 0), dtype=torch.float32, device=device)
+            if greedy
+            else logits_to_probs(corrected_logits, temperature)
+        )
         confidence = drafter.predict_confidence_step(
             hidden,
             prev_token_ids=torch.cat([draft_input_ids[:, :1], sampled[:, :-1]], dim=1),

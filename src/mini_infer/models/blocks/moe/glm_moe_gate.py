@@ -33,6 +33,7 @@ from torch.nn import functional
 from mini_infer.distributed.comm import all_reduce_sum
 from mini_infer.distributed.linear import _split_size
 from mini_infer.models.blocks.activations import GateUpActivation, swiglu
+from mini_infer.models.blocks.moe import grouped_experts
 from mini_infer.models.blocks.moe.fp8_expert import Fp8Expert, PackedFp8Experts
 from mini_infer.models.blocks.moe.fp8_grouped_kernel import supports_block_fp8_grouped_mm
 from mini_infer.models.blocks.moe.grouped_experts import supports_grouped_experts
@@ -93,19 +94,22 @@ class GlmNoAuxTcGate(nn.Module):
         scores = logits.sigmoid()
         choice = scores + self.e_score_correction_bias
 
-        # Grouped top-k (DeepSeek): score each group by its top-2 experts, keep
-        # the best `topk_group` groups, mask the rest before the final top-k.
-        n_per_group = self.n_routed_experts // self.n_group
-        group_scores = choice.view(-1, self.n_group, n_per_group).topk(2, dim=-1)[0].sum(dim=-1)
-        group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1.0)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(-1, self.n_group, n_per_group)
-            .reshape(-1, self.n_routed_experts)
-        )
-        choice_masked = choice.masked_fill(~score_mask.bool(), float("-inf"))
+        if self.topk_group >= self.n_group:
+            choice_masked = choice
+        else:
+            # Grouped top-k (DeepSeek): score each group by its top-2 experts, keep
+            # the best `topk_group` groups, mask the rest before the final top-k.
+            n_per_group = self.n_routed_experts // self.n_group
+            group_scores = choice.view(-1, self.n_group, n_per_group).topk(2, dim=-1)[0].sum(dim=-1)
+            group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
+            group_mask = torch.zeros_like(group_scores)
+            group_mask.scatter_(1, group_idx, 1.0)
+            score_mask = (
+                group_mask.unsqueeze(-1)
+                .expand(-1, self.n_group, n_per_group)
+                .reshape(-1, self.n_routed_experts)
+            )
+            choice_masked = choice.masked_fill(~score_mask.bool(), float("-inf"))
 
         topk_indices = torch.topk(choice_masked, k=self.top_k, dim=-1, sorted=False)[1]
         # Expert weights come from the UNBIASED sigmoid scores.
@@ -214,24 +218,26 @@ class GlmMoeFFN(nn.Module):
 
     def _grouped_pack(self, flat: torch.Tensor) -> PackedSwigluExperts | PackedFp8Experts | None:
         """The packed experts when this forward takes the grouped path, else `None`."""
-        if not supports_grouped_experts(flat.device):
+        if grouped_experts._DISABLED_FOR_BENCH:
             return None
         pack = self._expert_pack
-        if self._expert_dtype == "bf16":
-            bf16_pack = pack if isinstance(pack, PackedSwigluExperts) else None
-            self._expert_pack = PackedSwigluExperts.current(bf16_pack, self.experts)
-            return self._expert_pack
-        # The FP8 kernel rounds the dequantized weight to bf16 and multiplies
-        # in the activation dtype, which matches `Fp8Expert` for 16-bit inputs.
-        if (
-            self._fp8_packable
-            and flat.dtype in (torch.bfloat16, torch.float16)
-            and supports_block_fp8_grouped_mm(flat.device)
-        ):
-            fp8_pack = pack if isinstance(pack, PackedFp8Experts) else None
-            self._expert_pack = PackedFp8Experts.current(fp8_pack, self.experts)
-            return self._expert_pack
-        return None
+        if self._expert_dtype == "fp8":
+            # The FP8 kernel rounds the dequantized weight to bf16 and multiplies
+            # in the activation dtype, which matches `Fp8Expert` for 16-bit inputs.
+            if (
+                self._fp8_packable
+                and flat.dtype in (torch.bfloat16, torch.float16)
+                and supports_block_fp8_grouped_mm(flat.device)
+            ):
+                fp8_pack = pack if isinstance(pack, PackedFp8Experts) else None
+                self._expert_pack = PackedFp8Experts.current(fp8_pack, self.experts)
+                return self._expert_pack
+            return None
+        if not supports_grouped_experts(flat.device, dtype=flat.dtype):
+            return None
+        bf16_pack = pack if isinstance(pack, PackedSwigluExperts) else None
+        self._expert_pack = PackedSwigluExperts.current(bf16_pack, self.experts)
+        return self._expert_pack
 
     def _loop_experts(
         self, flat: torch.Tensor, top_k_indices: torch.Tensor, top_k_weights: torch.Tensor

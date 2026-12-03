@@ -252,6 +252,25 @@ def kda_chunkwise(
     dim_v = v.shape[-1]
     out_dtype = v.dtype
 
+    from mini_infer.models.blocks.kda_kernel import (
+        _is_power_of_two,
+        kda_chunkwise_triton,
+        supports_kda_kernel,
+    )
+
+    if (
+        supports_kda_kernel(q.device)
+        and chunk_size >= 16
+        and _is_power_of_two(chunk_size)
+        and dim_k >= 16
+        and _is_power_of_two(dim_k)
+        and dim_v >= 16
+        and _is_power_of_two(dim_v)
+    ):
+        return kda_chunkwise_triton(
+            q, k, v, g, beta, initial_state=initial_state, chunk_size=chunk_size
+        )
+
     pad = (-seq_len) % chunk_size
     if pad:
         q, k, v, g, beta = (

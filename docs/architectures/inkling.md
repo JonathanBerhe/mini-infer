@@ -117,6 +117,14 @@ cross-expert sum runs in fp32. This differs enough from `GlmNoAuxTcGate`
 (weights from unbiased sigmoid scores, grouped top-k, shared expert outside
 the normalization) that it gets its own gate in `inkling/moe.py`.
 
+On Hopper and newer GPUs with bf16 activations, `InklingMoE` packs its
+routed experts onto `PackedSwigluExperts` with fused `swiglu`. Combined with
+fused norms, `logits_rows`, and zero-sync SConv and attention paths, a
+2-layer Inkling model on one H100 runs 15.4x faster on T=1k prefill
+(113.87 ms to 7.39 ms) and 4.04x faster on B=1 decode (35.42 ms to 8.78 ms),
+with host syncs down from 1,505 to 6. See
+[2026-12-02-nvidia-gpu-kernel-optimizations.md](../benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
+
 ## 4. Unembedding
 
 muP-style: `logits = lm_head(h / logits_mup_width_multiplier)` with

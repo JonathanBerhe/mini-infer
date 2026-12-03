@@ -13,6 +13,7 @@ from torch import nn
 from torch.nn import functional
 
 from mini_infer.distributed.linear import ColumnParallelLinear, RowParallelLinear
+from mini_infer.models.blocks.silu_mul_kernel import fused_gelu_mul, silu_mul_rows
 
 
 class GeGLU(nn.Module):
@@ -23,6 +24,12 @@ class GeGLU(nn.Module):
         self.down_proj = RowParallelLinear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate = functional.gelu(self.gate_proj(x), approximate="tanh")
-        out: torch.Tensor = self.down_proj(gate * self.up_proj(x))
+        gate_proj = self.gate_proj(x)
+        up_proj = self.up_proj(x)
+        rows = silu_mul_rows(gate_proj, up_proj)
+        if rows is not None:
+            gated = fused_gelu_mul(*rows, gate_proj.shape)
+        else:
+            gated = functional.gelu(gate_proj, approximate="tanh") * up_proj
+        out: torch.Tensor = self.down_proj(gated)
         return out

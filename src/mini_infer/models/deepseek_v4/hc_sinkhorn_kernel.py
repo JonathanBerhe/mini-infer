@@ -140,32 +140,16 @@ if _TRITON_AVAILABLE:
         row_sum = tl.sum(comb, axis=1)
         comb = comb / row_sum[:, None] + eps
 
-        # --- First iteration step 2: column-normalize with eps. ---
-        # Expressed as a scale vector instead of dividing the matrix:
-        # dividing every column k by (col_sum[k] + eps) is the same as
-        # multiplying the matrix by col_scale broadcast along rows.
-        col_sum0 = tl.sum(comb, axis=0)
-        col_scale = 1.0 / (col_sum0 + eps)
-        row_scale = tl.full((HC,), 1.0, dtype=tl.float32)
+        # First iteration step 2: column-normalize with eps.
+        col_sum = tl.sum(comb, axis=0)
+        comb = comb / (col_sum[None, :] + eps)
 
-        # --- Remaining iterations: row-then-column normalize. ---
-        # The loop carries ONLY the 1D scale vectors. `comb` stays
-        # loop-invariant; each reduction operates on `scaled`, a fresh
-        # body-local value. The current matrix at any step is exactly
-        # comb * row_scale[:, None] * col_scale[None, :], so the row /
-        # col sums equal the reference's sums over its sequentially
-        # divided matrix. FP reassociation drift (multiplicative
-        # composition vs sequential division) measured at ~4e-7
-        # max-abs on FP32, far inside the parity tolerance.
+        # Remaining iterations: direct in-place row-then-column normalize.
         for _ in range(SINKHORN_ITERS - 1):
-            scaled = comb * row_scale[:, None] * col_scale[None, :]
-            row_sum = tl.sum(scaled, axis=1)
-            row_scale = row_scale / (row_sum + eps)
-            scaled2 = comb * row_scale[:, None] * col_scale[None, :]
-            col_sum = tl.sum(scaled2, axis=0)
-            col_scale = col_scale / (col_sum + eps)
-
-        comb = comb * row_scale[:, None] * col_scale[None, :]
+            row_sum = tl.sum(comb, axis=1)
+            comb = comb / (row_sum[:, None] + eps)
+            col_sum = tl.sum(comb, axis=0)
+            comb = comb / (col_sum[None, :] + eps)
 
         tl.store(
             comb_ptr + row * HC * HC + offs_j[:, None] * HC + offs_k[None, :],

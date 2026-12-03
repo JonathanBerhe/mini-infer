@@ -82,13 +82,14 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
         HAS_WEIGHT: tl.constexpr,
         SCALE_FIRST: tl.constexpr,
+        GEMMA: tl.constexpr,
     ) -> None:
-        """One program per row; the row is `BLOCK` wide (masked to `n_cols`).
+        """One program per row, with the row `BLOCK` wide and masked to `n_cols`.
 
-        `SCALE_FIRST=False` is `RMSNorm`'s order: `(x * r)` is cast to x's
-        dtype, then multiplied by the weight. `SCALE_FIRST=True` is the V4
-        q-norm's: `r` is cast to x's dtype first, then `x * r`. Each cast and
-        each multiply rounds as the PyTorch op does.
+        `GEMMA=True` runs GemmaRMSNorm: `(1 + w) * (x * r)` in fp32, then casts
+        to the output dtype. `SCALE_FIRST=False` runs `RMSNorm`: `(x * r)` casts
+        to the input dtype, then multiplies by the weight. `SCALE_FIRST=True`
+        runs the V4 q-norm order: `r` casts to the input dtype first, then `x * r`.
         """
         row = tl.program_id(0).to(tl.int64)
         cols = tl.arange(0, BLOCK)
@@ -98,7 +99,10 @@ if _TRITON_AVAILABLE:
         x = tl.load(x_ptr + row * stride_x + cols, mask=ok, other=0.0).to(tl.float32)
         variance = tl.sum(x * x, axis=0) * inv_n
         r = tl.math.rsqrt(variance + eps)
-        if SCALE_FIRST:
+        if GEMMA:
+            w = tl.load(w_ptr + cols, mask=ok, other=0.0).to(tl.float32)
+            y = (1.0 + w) * (x * r)
+        elif SCALE_FIRST:
             y = x * r.to(in_ty).to(tl.float32)
         else:
             y = (x * r).to(in_ty).to(tl.float32)
@@ -155,16 +159,19 @@ def fused_rms_norm(
     eps: float,
     *,
     scale_first: bool = False,
+    gemma: bool = False,
 ) -> torch.Tensor:
-    """One norm in one launch. `rows` comes from `rms_norm_rows`; returns `shape`.
+    """Run one RMSNorm in one launch from `rows` and return `shape`.
 
-    The output dtype is the PyTorch path's: `promote_types(weight, x)` with a
-    weight, else x's. Runs on CPU tensors only under `TRITON_INTERPRET=1`.
+    For `gemma=True`, output keeps `rows.dtype`. Otherwise output dtype is
+    `promote_types(weight, rows)` when `weight` is set, or `rows.dtype`.
     """
     if not _TRITON_AVAILABLE:
         raise RuntimeError("fused_rms_norm needs Triton")
     n_rows, n_cols = rows.shape
-    dtype = rows.dtype if weight is None else torch.promote_types(weight.dtype, rows.dtype)
+    dtype = (
+        rows.dtype if (weight is None or gemma) else torch.promote_types(weight.dtype, rows.dtype)
+    )
     out = torch.empty(shape, dtype=dtype, device=rows.device)
     if n_rows == 0:
         return out
@@ -180,6 +187,7 @@ def fused_rms_norm(
         BLOCK=block,
         HAS_WEIGHT=weight is not None,
         SCALE_FIRST=scale_first,
+        GEMMA=gemma,
         num_warps=_num_warps(block),
     )
     return out

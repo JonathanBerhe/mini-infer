@@ -56,18 +56,14 @@ class VanillaMarkovHead(nn.Module):
         *,
         first_prev_token_ids: torch.Tensor,
         temperature: float = 0.0,
+        need_logits: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sequentially sample a whole block, conditioning each step on the last SAMPLED token.
+        """Sequentially sample a whole block with the Markov bias at each step.
 
-        `base_logits`: `(batch, proposal_len, vocab)`, the block's bidirectionally-
-        computed base logits. `first_prev_token_ids`: `(batch,)`, the anchor token
-        that precedes position 0 (the last committed/verified token). Returns
-        `(sampled_tokens, corrected_logits)`, both `(batch, proposal_len[, vocab])`.
-
-        This loop is the only sequential part of the drafter: DeepSpec's
-        `VanillaMarkov.sample_block_tokens`. Greedy (`temperature < 1e-5`)
-        collapses each step to `argmax`, matching `deepspec/utils/sampling.py`'s
-        `sample_tokens`.
+        `base_logits` has shape `(batch, proposal_len, vocab)`.
+        `first_prev_token_ids` has shape `(batch,)`. Returns
+        `(sampled_tokens, corrected_logits)`. When `need_logits` is False,
+        `corrected_logits` is not materialized and `base_logits` is returned.
         """
         batch_size, proposal_len = base_logits.shape[:2]
         if proposal_len == 0:
@@ -75,14 +71,20 @@ class VanillaMarkovHead(nn.Module):
             return empty, base_logits
 
         sampled_tokens = []
-        corrected_logits = []
+        corrected_logits = torch.empty_like(base_logits) if need_logits else None
         prev_token_ids = first_prev_token_ids.long()
+        greedy = temperature < 1e-5
         for step_idx in range(proposal_len):
             step_logits = self.apply_step_logits(
                 base_logits[:, step_idx, :], token_ids=prev_token_ids
             )
-            corrected_logits.append(step_logits.unsqueeze(1))
-            next_token_ids = sample_tokens(step_logits.unsqueeze(1), temperature).squeeze(1)
+            if corrected_logits is not None:
+                corrected_logits[:, step_idx, :] = step_logits
+            if greedy:
+                next_token_ids = step_logits.argmax(dim=-1)
+            else:
+                next_token_ids = sample_tokens(step_logits.unsqueeze(1), temperature).squeeze(1)
             sampled_tokens.append(next_token_ids)
             prev_token_ids = next_token_ids
-        return torch.stack(sampled_tokens, dim=1), torch.cat(corrected_logits, dim=1)
+        out_logits = corrected_logits if corrected_logits is not None else base_logits
+        return torch.stack(sampled_tokens, dim=1), out_logits

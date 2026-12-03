@@ -122,7 +122,7 @@ class _DeepseekV2DecoderLayer(nn.Module):
 
     def __init__(self, cfg: DeepseekV2Config, layer_idx: int) -> None:
         super().__init__()
-        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.self_attn = MLAAttention(
             hidden_size=cfg.hidden_size,
             num_heads=cfg.num_attention_heads,
@@ -135,7 +135,7 @@ class _DeepseekV2DecoderLayer(nn.Module):
             attention_bias=cfg.attention_bias,
             layer_idx=layer_idx,
         )
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         # FFN: dense for first_k_dense_replace layers, MoE after.
         if cfg.is_moe_layer(layer_idx):
             self.mlp: nn.Module = MoEFFN(
@@ -180,7 +180,7 @@ class _DeepseekV2InnerModel(nn.Module):
         self.layers = nn.ModuleList(
             [_DeepseekV2DecoderLayer(cfg, layer_idx) for layer_idx in range(cfg.num_hidden_layers)]
         )
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
 
 
 # Translate HF MoE keys (`mlp.experts.{j}.{w}_proj.weight`) → our
@@ -227,11 +227,15 @@ class DeepseekV2ForCausalLM(BaseCausalLM):
         position_ids: torch.Tensor,
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        logits_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.model.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(x, position_ids)
         for layer in self.model.layers:
             x = layer(x, (cos, sin), past_key_values, cu_seqlens_q)
+        if logits_rows is not None:
+            x = x.index_select(1, logits_rows)
         x = self.model.norm(x)
         logits: torch.Tensor = self.lm_head(x)
         return logits

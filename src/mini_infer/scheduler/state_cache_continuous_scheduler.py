@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import inspect
 import logging
 import queue
 import threading
@@ -105,6 +106,10 @@ class StateCacheContinuousScheduler:
         self._model = generator.model
         self._device = generator.device
         self._dtype = generator.dtype
+        prefill_fn = getattr(self._model, "forward_prefill_with_cache", None)
+        self._prefill_last_token_only = callable(prefill_fn) and (
+            "last_token_only" in inspect.signature(prefill_fn).parameters
+        )
         if cuda_graph and not supports_decode_cuda_graph(self._model, self._device):
             raise ValueError(
                 f"cuda_graph=True needs a CUDA device and a model with "
@@ -291,7 +296,13 @@ class StateCacheContinuousScheduler:
         else:
             input_ids = torch.tensor([prompt_ids], device=self._device, dtype=torch.long)
             with torch.inference_mode():
-                logits = self._model.forward_prefill_with_cache(input_ids, state_cache=temp)
+                if self._prefill_last_token_only:
+                    model_any: Any = self._model
+                    logits = model_any.forward_prefill_with_cache(
+                        input_ids, state_cache=temp, last_token_only=True
+                    )
+                else:
+                    logits = self._model.forward_prefill_with_cache(input_ids, state_cache=temp)
                 first_token = sample(logits[0, -1, :], params)
         self._copy_row(temp, src=0, dst=slot_idx)
         self._slots[slot_idx] = _Slot(

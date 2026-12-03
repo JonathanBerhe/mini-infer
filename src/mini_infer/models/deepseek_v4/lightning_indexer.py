@@ -49,7 +49,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from torch.nn.functional import relu
 
 from mini_infer.distributed.comm import all_reduce_sum
 from mini_infer.distributed.linear import ColumnParallelLinear
@@ -61,18 +60,68 @@ if TYPE_CHECKING:
     from mini_infer.cache.state_cache import _IndexerState
 
 
+# Max elements in one `(B, T_c, n_h, n_k)` indexer score tile (~256 MB in fp32).
+_INDEXER_SCORE_ELEM_LIMIT = 64 * 1024 * 1024
+_INDEXER_Q_CHUNK = 512
+
+
+def _score_indexer_queries(
+    q: torch.Tensor,
+    compressed_k: torch.Tensor,
+    weights: torch.Tensor,
+) -> torch.Tensor:
+    """Compute head-weighted ReLU dot scores `(B, T, n_k)`, chunking long prefills."""
+    bsz, seqlen, n_h, head_dim = q.shape
+    n_k = compressed_k.shape[1]
+    if n_k == 0:
+        return torch.empty((bsz, seqlen, 0), dtype=torch.float32, device=q.device)
+    use_half = (
+        q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and compressed_k.dtype == q.dtype
+    )
+    k_t = compressed_k.transpose(-1, -2) if use_half else compressed_k.float().transpose(-1, -2)
+    weights_f32 = weights.float()
+
+    def _chunk(q_c: torch.Tensor, w_c: torch.Tensor) -> torch.Tensor:
+        t_c = q_c.shape[1]
+        q_2d = (q_c if use_half else q_c.float()).reshape(bsz, t_c * n_h, head_dim)
+        per_head = torch.bmm(q_2d, k_t).view(bsz, t_c, n_h, n_k).float()
+        per_head.relu_()
+        return (per_head * w_c.unsqueeze(-1)).sum(dim=2)
+
+    if seqlen <= _INDEXER_Q_CHUNK or bsz * seqlen * n_h * n_k <= _INDEXER_SCORE_ELEM_LIMIT:
+        local_score = _chunk(q, weights_f32)
+    else:
+        local_score = torch.empty((bsz, seqlen, n_k), dtype=torch.float32, device=q.device)
+        for start in range(0, seqlen, _INDEXER_Q_CHUNK):
+            end = min(start + _INDEXER_Q_CHUNK, seqlen)
+            local_score[:, start:end] = _chunk(q[:, start:end], weights_f32[:, start:end])
+    return all_reduce_sum(local_score)
+
+
 def _topk_lower_index_on_ties(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """`scores.topk(k)` along the last dim, where equal scores go to the lower index.
 
-    `torch.topk` leaves the order of equal values open, and it changes with the
-    width of the input. The two decode steps score different widths: the scalar
-    step the valid prefix, the ragged step the whole buffer. So exact ties (for
-    example blocks whose ReLU zeroed every head, which score 0) could pick
-    other blocks in each, and a request's tokens would depend on the cache size
-    and the batch. A stable sort breaks the ties by index in both.
+    Packs each fp32 score into an order-preserving signed int32 in the high
+    32 bits and `width - 1 - index` in the low 32 bits of an int64 key. One
+    `torch.topk` over the packed keys breaks ties deterministically in favor of
+    the lower index with zero host syncs, so it stays CUDA-graph-safe and avoids
+    sorting the full buffer.
     """
-    values, indices = torch.sort(scores, dim=-1, descending=True, stable=True)
-    return values[..., :k], indices[..., :k]
+    width = scores.shape[-1]
+    if k == 0 or width == 0:
+        empty_v = scores[..., :0]
+        empty_i = torch.empty((*scores.shape[:-1], 0), dtype=torch.int64, device=scores.device)
+        return empty_v, empty_i
+    # Normalize -0.0 to +0.0 before bit reinterpretation so both share one key.
+    bits = (scores.float() + 0.0).contiguous().view(torch.int32)
+    ordered = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    tie_break = (width - 1 - torch.arange(width, device=scores.device, dtype=torch.int64)).view(
+        *([1] * (scores.ndim - 1)), width
+    )
+    keys = (ordered.to(torch.int64) << 32) | tie_break
+    _, indices = torch.topk(keys, k, dim=-1, largest=True, sorted=True)
+    values = scores.gather(-1, indices)
+    return values, indices
 
 
 class LightningIndexer(nn.Module):
@@ -224,14 +273,7 @@ class LightningIndexer(nn.Module):
         weights = self.weights_proj(hidden_states) * self._weight_scale  # (B, T, n_h_local)
 
         # ---- Score: per-head dot-product, ReLU'd, weighted-summed across heads ----
-        # einsum: (B, T, n_h_local, d) x (B, n_compressed, d) -> (B, T, n_h_local, n_compressed)
-        per_head_score = torch.einsum("bthd,bkd->bthk", q.float(), compressed_k.float())
-        per_head_score = relu(per_head_score)
-        # Weighted sum across this rank's heads. Under TP each rank holds
-        # only its head slice's contribution; we all-reduce so every rank
-        # has the full cross-head score before top-k.
-        local_index_score = (per_head_score * weights.unsqueeze(-1)).sum(dim=2)
-        index_score = all_reduce_sum(local_index_score)
+        index_score = _score_indexer_queries(q, compressed_k, weights)
         # index_score: (B, T, n_compressed) — replicated after the reduce.
 
         # ---- Causal mask: query at position t can only see compressed blocks j < (t+1)/m ----
@@ -321,12 +363,7 @@ class LightningIndexer(nn.Module):
 
         # ---- Per-token per-head weighting + score + causal-masked top-k ----
         per_token_head_weights = self.weights_proj(hidden_states) * self._weight_scale
-
-        per_head_score = torch.einsum("bthd,bkd->bthk", q.float(), compressed_keys.float())
-        per_head_score = relu(per_head_score)
-        # Per-rank partial score; all-reduce to recover full cross-head sum.
-        local_index_score = (per_head_score * per_token_head_weights.unsqueeze(-1)).sum(dim=2)
-        index_score = all_reduce_sum(local_index_score)
+        index_score = _score_indexer_queries(q, compressed_keys, per_token_head_weights)
 
         cutoff_per_query = (
             torch.arange(1, seqlen + 1, device=hidden_states.device) // compression_ratio
@@ -431,13 +468,7 @@ class LightningIndexer(nn.Module):
         per_token_head_weights = (
             self.weights_proj(hidden_state) * self._weight_scale
         )  # (B, 1, n_h_local)
-
-        per_head_score = torch.einsum("bthd,bkd->bthk", q.float(), compressed_keys.float())
-        per_head_score = relu(per_head_score)
-        local_index_score = (per_head_score * per_token_head_weights.unsqueeze(-1)).sum(dim=2)
-        # All-reduce across ranks to recover the full cross-head sum.
-        index_score = all_reduce_sum(local_index_score)
-        # index_score: (B, 1, n_valid_compressed) — replicated.
+        index_score = _score_indexer_queries(q, compressed_keys, per_token_head_weights)
 
         actual_top_k = min(self.top_k, n_valid_compressed)
         # (B, 1, actual_top_k); the lower block wins a tie, as in the ragged step.
@@ -494,9 +525,7 @@ class LightningIndexer(nn.Module):
         compressed_keys = indexer_state.compressed_kv
         n_compressed_max = compressed_keys.shape[1]
         per_token_head_weights = self.weights_proj(hidden_state) * self._weight_scale
-        per_head_score = relu(torch.einsum("bthd,bkd->bthk", q.float(), compressed_keys.float()))
-        local_index_score = (per_head_score * per_token_head_weights.unsqueeze(-1)).sum(dim=2)
-        index_score = all_reduce_sum(local_index_score)  # (B, 1, n_compressed_max)
+        index_score = _score_indexer_queries(q, compressed_keys, per_token_head_weights)
 
         # Mask each row's not-yet-valid blocks: block k is valid iff k < (pos+1)//m.
         n_valid = (positions.to(torch.int64) + 1) // compression_ratio  # (B,)

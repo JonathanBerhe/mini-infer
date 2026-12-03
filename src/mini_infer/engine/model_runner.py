@@ -88,6 +88,10 @@ class ModelRunner:
         self._decode_graph: PagedDecodeGraph | None = None
         # Set by `enable_prefill_graph`: other packed steps that fit a bucket replay one.
         self._prefill_graph: PagedPrefillGraph | None = None
+        forward_fn = getattr(model, "forward", None)
+        self._selects_rows = callable(forward_fn) and (
+            "logits_rows" in inspect.signature(forward_fn).parameters
+        )
         # Set by `enable_tpu_compiled_decode`: TPU decode steps replay a static compiled bucket.
         self._tpu_compiled_decode: TpuCompiledDecode | None = None
 
@@ -303,7 +307,7 @@ class ModelRunner:
 
     def _model_selects_rows(self) -> bool:
         """Whether the model's forward takes `logits_rows` and runs the head on those rows only."""
-        return "logits_rows" in inspect.signature(self._model.forward).parameters
+        return self._selects_rows
 
     def forward_step(
         self,

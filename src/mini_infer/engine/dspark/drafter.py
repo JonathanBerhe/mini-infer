@@ -113,7 +113,7 @@ class Qwen3DSparkConfig:
 class Qwen3DSparkDecoderLayer(nn.Module):
     def __init__(self, cfg: Qwen3DSparkConfig, layer_idx: int) -> None:
         super().__init__()
-        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.self_attn = DSparkAttention(
             hidden_size=cfg.hidden_size,
             num_attention_heads=cfg.num_attention_heads,
@@ -122,7 +122,7 @@ class Qwen3DSparkDecoderLayer(nn.Module):
             rms_norm_eps=cfg.rms_norm_eps,
             layer_idx=layer_idx,
         )
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.mlp = SwiGLU(cfg.hidden_size, cfg.intermediate_size)
 
     def forward(
@@ -157,7 +157,7 @@ class Qwen3DSparkDrafter(nn.Module):
         self.layers = nn.ModuleList(
             [Qwen3DSparkDecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers)]
         )
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.rotary_emb = RotaryEmbedding(cfg.head_dim, base=cfg.rope_theta)
         # Projects the concatenation of len(target_layer_ids) target-layer
         # hidden states (each cfg.hidden_size wide) down to one cfg.hidden_size
@@ -165,7 +165,7 @@ class Qwen3DSparkDrafter(nn.Module):
         self.fc = nn.Linear(
             len(cfg.target_layer_ids) * cfg.hidden_size, cfg.hidden_size, bias=False
         )
-        self.hidden_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.hidden_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         # Own copy, not tied to the target's lm_head: the released checkpoint
         # ships full independent embed_tokens/lm_head tensors
         # (tie_word_embeddings: false; see ADR-027).
@@ -239,12 +239,14 @@ class Qwen3DSparkDrafter(nn.Module):
         *,
         first_prev_token_ids: torch.Tensor,
         temperature: float = 0.0,
+        need_logits: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sequentially samples the block, applying the Markov correction per position.
+        """Sequentially sample the block and apply the Markov bias per position.
 
         Returns `(sampled_tokens, corrected_logits)`. Without a Markov head
-        (`markov_rank == 0`), each position samples independently from its
-        own base logits (no bias, no sequential dependency).
+        (`markov_rank == 0`), each position samples from its own base logits.
+        When `need_logits` is False, the returned logits tensor is a placeholder
+        and the caller skips writing corrected logits.
         """
         batch_size, proposal_len = base_logits.shape[:2]
         if proposal_len == 0:
@@ -253,7 +255,10 @@ class Qwen3DSparkDrafter(nn.Module):
         if self.markov_head is None:
             return sample_tokens(base_logits, temperature), base_logits
         return self.markov_head.sample_block_tokens(
-            base_logits, first_prev_token_ids=first_prev_token_ids, temperature=temperature
+            base_logits,
+            first_prev_token_ids=first_prev_token_ids,
+            temperature=temperature,
+            need_logits=need_logits,
         )
 
     @staticmethod

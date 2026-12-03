@@ -232,7 +232,7 @@ def test_pack_made_in_inference_mode_still_trains() -> None:
 
 
 def _force_grouped(monkeypatch: pytest.MonkeyPatch, module: object) -> None:
-    monkeypatch.setattr(module, "supports_grouped_experts", lambda device: True)
+    monkeypatch.setattr(module, "supports_grouped_experts", lambda device, dtype=None: True)
 
 
 @pytest.mark.parametrize("n_shared_experts", [0, 1])

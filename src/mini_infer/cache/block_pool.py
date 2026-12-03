@@ -450,13 +450,17 @@ class BlockPool:
             self._rotation: torch.Tensor | None = None
             self._k_codebook: torch.Tensor | None = None
             self._v_codebook: torch.Tensor | None = None
+            self._k_midpoints: torch.Tensor | None = None
+            self._v_midpoints: torch.Tensor | None = None
             self._fp8_storage: torch.Tensor | None = None
             self._fp8_scales: torch.Tensor | None = None
             self._fp8_scales_initialized: torch.Tensor | None = None
+            self._fp8_scales_host: list[list[float | None]] = []
             self._nvfp4_storage: torch.Tensor | None = None
             self._nvfp4_block_scales: torch.Tensor | None = None
             self._nvfp4_global_sf: torch.Tensor | None = None
             self._nvfp4_initialized: torch.Tensor | None = None
+            self._nvfp4_global_sf_host: list[list[float | None]] = []
         elif kv_quant == "fp8":
             # FP8 e4m3fn paged storage with the same NHD layout the bf16
             # path uses, plus a per-(layer, side, kv_head) scale tensor.
@@ -480,16 +484,20 @@ class BlockPool:
             self._fp8_scales_initialized = torch.zeros(
                 num_layers, 2, dtype=torch.bool, device=device
             )
+            self._fp8_scales_host = [[None, None] for _ in range(num_layers)]
             self._compressed_storage = None
             self._scales_storage = None
             self._radii_storage = None
             self._rotation = None
             self._k_codebook = None
             self._v_codebook = None
+            self._k_midpoints = None
+            self._v_midpoints = None
             self._nvfp4_storage = None
             self._nvfp4_block_scales = None
             self._nvfp4_global_sf = None
             self._nvfp4_initialized = None
+            self._nvfp4_global_sf_host = []
             self._storage = torch.empty(0, dtype=dtype, device=device)
         elif kv_quant == "nvfp4":
             # NVFP4 paged storage. Two side-by-side tensors per (layer,
@@ -526,15 +534,19 @@ class BlockPool:
             )
             self._nvfp4_global_sf = torch.ones(num_layers, 2, dtype=torch.float32, device=device)
             self._nvfp4_initialized = torch.zeros(num_layers, 2, dtype=torch.bool, device=device)
+            self._nvfp4_global_sf_host = [[None, None] for _ in range(num_layers)]
             self._fp8_storage = None
             self._fp8_scales = None
             self._fp8_scales_initialized = None
+            self._fp8_scales_host = []
             self._compressed_storage = None
             self._scales_storage = None
             self._radii_storage = None
             self._rotation = None
             self._k_codebook = None
             self._v_codebook = None
+            self._k_midpoints = None
+            self._v_midpoints = None
             self._storage = torch.empty(0, dtype=dtype, device=device)
         else:
             # Both turbo4 and turbo3 pack 4 bits per element, so the
@@ -591,13 +603,17 @@ class BlockPool:
             # tensors are tiny (~96 bytes total) so we always allocate.
             self._k_codebook = lloyd_max_codebook(3, dtype=torch.float32, device=device)
             self._v_codebook = lloyd_max_codebook(4, dtype=torch.float32, device=device)
+            self._k_midpoints = (self._k_codebook[:-1] + self._k_codebook[1:]) * 0.5
+            self._v_midpoints = (self._v_codebook[:-1] + self._v_codebook[1:]) * 0.5
             self._fp8_storage = None
             self._fp8_scales = None
             self._fp8_scales_initialized = None
+            self._fp8_scales_host = []
             self._nvfp4_storage = None
             self._nvfp4_block_scales = None
             self._nvfp4_global_sf = None
             self._nvfp4_initialized = None
+            self._nvfp4_global_sf_host = []
             # No bf16 _storage in compressed mode; using `.storage` raises.
             self._storage = torch.empty(0, dtype=dtype, device=device)
 

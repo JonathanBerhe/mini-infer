@@ -170,6 +170,9 @@ class GlmDsaIndexer(nn.Module):
         weights: torch.Tensor,
         cu_seqlens_q: torch.Tensor,
         cu_seqlens_k: torch.Tensor,
+        *,
+        cu_seqlens_q_list: list[int] | None = None,
+        cu_seqlens_k_list: list[int] | None = None,
     ) -> list[torch.Tensor]:
         """Score queries vs keys per request, causal-mask, return per-request top-k.
 
@@ -179,10 +182,20 @@ class GlmDsaIndexer(nn.Module):
         matching `mla_packed_attention_forward`'s causal rule. Indices are
         request-local into `[0, k_len)`.
         """
+        cu_q = (
+            cu_seqlens_q_list
+            if cu_seqlens_q_list is not None
+            else [int(x) for x in cu_seqlens_q.tolist()]
+        )
+        cu_k = (
+            cu_seqlens_k_list
+            if cu_seqlens_k_list is not None
+            else [int(x) for x in cu_seqlens_k.tolist()]
+        )
         topk_per_request: list[torch.Tensor] = []
-        for r in range(cu_seqlens_q.shape[0] - 1):
-            q_start, q_end = int(cu_seqlens_q[r]), int(cu_seqlens_q[r + 1])
-            k_start, k_end = int(cu_seqlens_k[r]), int(cu_seqlens_k[r + 1])
+        for r in range(len(cu_q) - 1):
+            q_start, q_end = cu_q[r], cu_q[r + 1]
+            k_start, k_end = cu_k[r], cu_k[r + 1]
             q_len, k_len = q_end - q_start, k_end - k_start
             if q_len == 0:
                 topk_per_request.append(torch.empty(0, 0, dtype=torch.int64, device=q.device))
@@ -244,4 +257,12 @@ class GlmDsaIndexer(nn.Module):
         k_full_packed, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(
             layer_idx, stream_name
         )
-        return self._causal_topk(q, k_full_packed.squeeze(1), weights, cu_seqlens_q, cu_seqlens_k)
+        return self._causal_topk(
+            q,
+            k_full_packed.squeeze(1),
+            weights,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            cu_seqlens_q_list=past_key_values.cu_seqlens_q_list(cu_seqlens_q),
+            cu_seqlens_k_list=past_key_values.cu_seqlens_k_list(),
+        )

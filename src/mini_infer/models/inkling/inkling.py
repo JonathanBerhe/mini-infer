@@ -215,14 +215,16 @@ def _sconv_cached(
         layer_idx,
         stream_name,
     )
-    history, cu_seqlens_k, _ = cache.materialize_packed_stream(layer_idx, stream_name)
+    history, _cu_seqlens_k, _ = cache.materialize_packed_stream(layer_idx, stream_name)
+    cu_q = cache.cu_seqlens_q_list(cu_seqlens_q)
+    cu_k = cache.cu_seqlens_k_list()
     out = torch.empty_like(x_packed)
     tail_len = module.kernel_size - 1
-    for batch_idx in range(cu_seqlens_q.shape[0] - 1):
-        q_start, q_end = int(cu_seqlens_q[batch_idx]), int(cu_seqlens_q[batch_idx + 1])
+    for batch_idx in range(len(cu_q) - 1):
+        q_start, q_end = cu_q[batch_idx], cu_q[batch_idx + 1]
         if q_end == q_start:
             continue
-        k_start, k_end = int(cu_seqlens_k[batch_idx]), int(cu_seqlens_k[batch_idx + 1])
+        k_start, k_end = cu_k[batch_idx], cu_k[batch_idx + 1]
         new_tokens = q_end - q_start
         # History BEFORE this step's tokens (which were just appended).
         hist_end = k_end - new_tokens
@@ -257,8 +259,8 @@ class _InklingAttention(nn.Module):
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, hidden, bias=False)
         self.k_sconv = InklingShortConv(kv_dim, cfg.conv_kernel_size)
         self.v_sconv = InklingShortConv(kv_dim, cfg.conv_kernel_size)
-        self.q_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
-        self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
+        self.q_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps, fused=True)
+        self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps, fused=True)
         self.rel_logits_proj = InklingRelativeLogits(cfg.d_rel, rel_extent)
 
     def forward(
@@ -302,16 +304,18 @@ class _InklingAttention(nn.Module):
             )
             q = (q.float() * tau[:, None, None]).to(q.dtype)
 
-        keys_full, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(self.layer_idx, "k")
+        keys_full, _cu_seqlens_k, _ = past_key_values.materialize_packed_stream(self.layer_idx, "k")
         values_full, _, _ = past_key_values.materialize_packed_stream(self.layer_idx, "v")
+        cu_q = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
+        cu_k = past_key_values.cu_seqlens_k_list()
 
         # Per-request additive mask: relative bias + causality (+ window),
         # consumed by the torch backend's block_mask path (which REPLACES
         # its built-in causal fill).
         block_mask: list[torch.Tensor] = []
-        for batch_idx in range(cu_seqlens_q.shape[0] - 1):
-            q_start, q_end = int(cu_seqlens_q[batch_idx]), int(cu_seqlens_q[batch_idx + 1])
-            k_start, k_end = int(cu_seqlens_k[batch_idx]), int(cu_seqlens_k[batch_idx + 1])
+        for batch_idx in range(len(cu_q) - 1):
+            q_start, q_end = cu_q[batch_idx], cu_q[batch_idx + 1]
+            k_start, k_end = cu_k[batch_idx], cu_k[batch_idx + 1]
             k_len = k_end - k_start
             q_positions = positions[q_start:q_end]
             k_positions = torch.arange(k_len, device=x.device)
@@ -329,8 +333,8 @@ class _InklingAttention(nn.Module):
             q,
             keys_full,
             values_full,
-            cu_seqlens_q,
-            cu_seqlens_k,
+            cu_q,
+            cu_k,
             self.softmax_scale,
             block_mask=block_mask,
         )
@@ -344,8 +348,8 @@ class _InklingDecoderLayer(nn.Module):
     def __init__(self, cfg: InklingConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
-        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.self_attn = _InklingAttention(cfg, layer_idx)
         self.attn_sconv = InklingShortConv(cfg.hidden_size, cfg.conv_kernel_size)
         self.mlp_sconv = InklingShortConv(cfg.hidden_size, cfg.conv_kernel_size)
@@ -404,11 +408,11 @@ class _InklingInnerModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.embed_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.embed_norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
         self.layers = nn.ModuleList(
             [_InklingDecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers)]
         )
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps, fused=True)
 
 
 # Stacked-3D FFN tensors in HF's state_dict, split to our per-expert modules.
@@ -465,10 +469,14 @@ class InklingForCausalLM(BaseCausalLM):
         position_ids: torch.Tensor,
         past_key_values: PagedKVCache,
         cu_seqlens_q: torch.Tensor,
+        *,
+        logits_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.model.embed_norm(self.model.embed_tokens(input_ids))
         for layer in self.model.layers:
             x = layer(x, position_ids, past_key_values, cu_seqlens_q)
+        if logits_rows is not None:
+            x = x.index_select(1, logits_rows)
         x = self.model.norm(x)
         # muP unembedding: divide by the width multiplier, then slice the
         # padded head rows off the logits.
