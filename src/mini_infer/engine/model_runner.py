@@ -26,7 +26,7 @@ from mini_infer.engine.paged_prefill_graph import (
 from mini_infer.engine.tokenizer import Tokenizer
 from mini_infer.models import load_model
 from mini_infer.models.base import BaseCausalLM
-from mini_infer.quant import quantize_model_to_int8
+from mini_infer.quant import quantize_model_to_fp8, quantize_model_to_int8
 
 logger = logging.getLogger(__name__)
 
@@ -121,12 +121,15 @@ class ModelRunner:
         model = load_model(model_name, dtype=actual_dtype, device=resolved)
 
         if quant is not None:
-            if quant != "int8":
-                raise ValueError(f"unsupported quant={quant!r}; expected None or 'int8'")
             skip = set() if quant_lm_head else set(_DEFAULT_QUANT_SKIP)
-            n_replaced = quantize_model_to_int8(model, skip_modules=skip)
+            if quant == "int8":
+                n_replaced = quantize_model_to_int8(model, skip_modules=skip)
+            elif quant == "fp8":
+                n_replaced = quantize_model_to_fp8(model, skip_modules=skip)
+            else:
+                raise ValueError(f"unsupported quant={quant!r}; expected None, 'int8', or 'fp8'")
             logger.info(
-                "Quantized %d nn.Linear modules to int8 (skip=%s)", n_replaced, sorted(skip)
+                "Quantized %d nn.Linear modules to %s (skip=%s)", n_replaced, quant, sorted(skip)
             )
 
         # Each owned model exposes its KV-cache dims; the pool is built from
