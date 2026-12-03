@@ -4,17 +4,93 @@ Splits a long prompt sequence across `cp_size` ranks along the sequence axis.
 Each rank keeps its local query chunk and rotates key/value chunks around the
 ring while accumulating attention outputs with exact online log-sum-exp (LSE)
 merging. Causal blocks strictly in the future (`kv_rank > cp_rank`) are skipped.
+
+On CUDA with FlashInfer installed and fp16/bf16 tensors, each ring block runs
+FlashInfer's fused `single_prefill_with_kv_cache(..., return_lse=True)` and
+merges states with `flashinfer.merge_state` so the `S_q x S_k` score matrix
+never materializes in HBM. Off CUDA (or in fp32), an exact PyTorch reference
+block path runs with the same ring schedule.
 """
 
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from mini_infer.device import is_cuda_device
 from mini_infer.distributed.group import is_initialized
+
+try:
+    import flashinfer as _flashinfer  # type: ignore[import-not-found]
+except ImportError:
+    _flashinfer = None
+
+
+def _can_use_flashinfer_ring(q: Tensor) -> bool:
+    """Return True when FlashInfer fused prefill + LSE merge can run on `q`."""
+    return (
+        _flashinfer is not None
+        and hasattr(_flashinfer, "single_prefill_with_kv_cache")
+        and hasattr(_flashinfer, "merge_state")
+        and is_cuda_device(q.device)
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.shape[-1] in (64, 128, 256)
+    )
+
+
+def _flashinfer_block_lse_nhd(
+    q_nhd: Tensor,
+    k_nhd: Tensor,
+    v_nhd: Tensor,
+    *,
+    sm_scale: float,
+    causal_local: bool,
+) -> tuple[Tensor, Tensor]:
+    """Run FlashInfer fused prefill on pre-transposed `(B, S, H, D)` tensors.
+
+    Returns `(out, lse)` with shapes `(B, S_q, H_q, D)` and `(B, S_q, H_q)` in
+    FlashInfer's native NHD layout and LSE convention.
+    """
+    assert _flashinfer is not None
+    batch = q_nhd.shape[0]
+    outs: list[Tensor] = []
+    lses: list[Tensor] = []
+    for b in range(batch):
+        out_b, lse_b = _flashinfer.single_prefill_with_kv_cache(
+            q_nhd[b],
+            k_nhd[b],
+            v_nhd[b],
+            causal=causal_local,
+            kv_layout="NHD",
+            sm_scale=sm_scale,
+            return_lse=True,
+        )
+        outs.append(out_b)
+        lses.append(lse_b)
+    return torch.stack(outs, dim=0), torch.stack(lses, dim=0)
+
+
+def _flashinfer_merge_batch(
+    out_acc: Tensor | None,
+    lse_acc: Tensor | None,
+    out_blk: Tensor,
+    lse_blk: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Merge `(B, S_q, H_q, D)` output and `(B, S_q, H_q)` LSE with `flashinfer.merge_state`."""
+    if out_acc is None or lse_acc is None:
+        return out_blk, lse_blk
+    assert _flashinfer is not None
+    merged_outs: list[Tensor] = []
+    merged_lses: list[Tensor] = []
+    for b in range(out_blk.shape[0]):
+        v_m, s_m = _flashinfer.merge_state(out_acc[b], lse_acc[b], out_blk[b], lse_blk[b])
+        merged_outs.append(v_m)
+        merged_lses.append(s_m)
+    return torch.stack(merged_outs, dim=0), torch.stack(merged_lses, dim=0)
 
 
 def _expand_kv_heads(x: Tensor, num_q_heads: int) -> Tensor:
@@ -110,15 +186,25 @@ def ring_attention_prefill(
         raise ValueError(f"cp_rank must be in [0, {cp_size}), got {cp_rank}")
 
     scale = (1.0 / math.sqrt(q.shape[-1])) if sm_scale is None else sm_scale
-    out_acc = torch.zeros_like(q, dtype=torch.float32)
-    lse_acc = torch.full(
-        (q.shape[0], q.shape[1], q.shape[2], 1),
-        float("-inf"),
-        dtype=torch.float32,
-        device=q.device,
-    )
+    use_fi = _can_use_flashinfer_ring(q)
 
     if cp_size == 1:
+        if use_fi:
+            out_nhd, _ = _flashinfer_block_lse_nhd(
+                q.transpose(1, 2).contiguous(),
+                k.transpose(1, 2).contiguous(),
+                v.transpose(1, 2).contiguous(),
+                sm_scale=scale,
+                causal_local=causal,
+            )
+            return out_nhd.transpose(1, 2).contiguous()
+        out_acc = torch.zeros_like(q, dtype=torch.float32)
+        lse_acc = torch.full(
+            (q.shape[0], q.shape[1], q.shape[2], 1),
+            float("-inf"),
+            dtype=torch.float32,
+            device=q.device,
+        )
         out_unnorm, m_blk, lse_blk = _attention_block_lse(
             q, k, v, sm_scale=scale, causal_local=causal
         )
@@ -130,23 +216,32 @@ def ring_attention_prefill(
             "ring_attention_prefill with cp_size > 1 requires an initialized process group"
         )
 
-    cur_k = k.contiguous()
-    cur_v = v.contiguous()
+    # Keep NHD layout across the entire ring when using FlashInfer to avoid per-step transposes.
+    q_work = q.transpose(1, 2).contiguous() if use_fi else q
+    cur_k = k.transpose(1, 2).contiguous() if use_fi else k.contiguous()
+    cur_v = v.transpose(1, 2).contiguous() if use_fi else v.contiguous()
     send_to = (cp_rank + 1) % cp_size
     recv_from = (cp_rank - 1) % cp_size
 
+    fi_out_acc: Tensor | None = None
+    fi_lse_acc: Tensor | None = None
+    ref_out_acc: Tensor | None = None
+    ref_lse_acc: Tensor | None = None
+    if not use_fi:
+        ref_out_acc = torch.zeros_like(q, dtype=torch.float32)
+        ref_lse_acc = torch.full(
+            (q.shape[0], q.shape[1], q.shape[2], 1),
+            float("-inf"),
+            dtype=torch.float32,
+            device=q.device,
+        )
+
     for step in range(cp_size):
         kv_rank = (cp_rank - step) % cp_size
-        if not causal or kv_rank <= cp_rank:
-            out_unnorm, m_blk, lse_blk = _attention_block_lse(
-                q,
-                cur_k,
-                cur_v,
-                sm_scale=scale,
-                causal_local=causal and (kv_rank == cp_rank),
-            )
-            out_acc, lse_acc = _merge_online_softmax(out_acc, lse_acc, out_unnorm, m_blk, lse_blk)
-
+        # Launch async ring exchange for the next step while computing the current block.
+        next_k: Tensor | None = None
+        next_v: Tensor | None = None
+        reqs: list[Any] = []
         if step + 1 < cp_size:
             next_k = torch.empty_like(cur_k)
             next_v = torch.empty_like(cur_v)
@@ -157,12 +252,37 @@ def ring_attention_prefill(
                 dist.P2POp(dist.irecv, next_v, recv_from, group=cp_group),
             ]
             reqs = dist.batch_isend_irecv(ops)
+
+        if not causal or kv_rank <= cp_rank:
+            causal_local = causal and (kv_rank == cp_rank)
+            if use_fi:
+                blk_out, blk_lse = _flashinfer_block_lse_nhd(
+                    q_work, cur_k, cur_v, sm_scale=scale, causal_local=causal_local
+                )
+                fi_out_acc, fi_lse_acc = _flashinfer_merge_batch(
+                    fi_out_acc, fi_lse_acc, blk_out, blk_lse
+                )
+            else:
+                assert ref_out_acc is not None and ref_lse_acc is not None
+                out_unnorm, m_blk, lse_blk = _attention_block_lse(
+                    q_work, cur_k, cur_v, sm_scale=scale, causal_local=causal_local
+                )
+                ref_out_acc, ref_lse_acc = _merge_online_softmax(
+                    ref_out_acc, ref_lse_acc, out_unnorm, m_blk, lse_blk
+                )
+
+        if step + 1 < cp_size:
             for req in reqs:
                 req.wait()
+            assert next_k is not None and next_v is not None
             cur_k = next_k
             cur_v = next_v
 
-    return out_acc.to(q.dtype)
+    if use_fi:
+        assert fi_out_acc is not None
+        return fi_out_acc.transpose(1, 2).contiguous()
+    assert ref_out_acc is not None
+    return ref_out_acc.to(q.dtype)
 
 
 def simulate_ring_attention_prefill(
