@@ -84,6 +84,51 @@ class KimiDsaIndexer(nn.Module):
         )
         return k.to(x.dtype)
 
+    def _score_and_topk(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        keys: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute `(B, T, index_topk)` selected key indices."""
+        batch, seq_len, _ = x.shape
+        use_half = (
+            x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and keys.dtype == x.dtype
+        )
+        q_raw = self.wq_b(q_lora).view(batch, seq_len, self.num_heads, self.head_dim)
+        # The head gate is rounded to the model dtype, then scored in fp32
+        # (SGLang's `index_bf16_head_gate` for K3.1).
+        weights = (self.weights_proj(x) * self.num_heads**-0.5).float()
+        if use_half:
+            q_2d = q_raw.reshape(batch, seq_len * self.num_heads, self.head_dim)
+            per_head = (
+                torch.bmm(q_2d, keys.transpose(-1, -2))
+                .view(batch, seq_len, self.num_heads, keys.shape[1])
+                .float()
+            )
+            per_head.mul_(self.softmax_scale).relu_()
+        else:
+            per_head = functional.relu(
+                torch.einsum("bqhd,bkd->bqhk", q_raw.float(), keys.float()) * self.softmax_scale
+            )
+        score = (per_head * weights.unsqueeze(-1)).sum(dim=2)
+        score = score.masked_fill(~valid, float("-inf"))
+        top: torch.Tensor = score.topk(self.index_topk, dim=-1).indices
+        return top
+
+    def select_indices(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        keys: torch.Tensor,
+        valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(top_indices, top_valid)`, both `(B, T, index_topk)`."""
+        top = self._score_and_topk(x, q_lora, keys, valid)
+        top_valid = valid.gather(-1, top)
+        return top, top_valid
+
     def select(
         self,
         x: torch.Tensor,
@@ -104,16 +149,6 @@ class KimiDsaIndexer(nn.Module):
             `(B, T, K)` bool: valid and among the `index_topk` best scores of
             its query. The caller runs this only when `K > index_topk`.
         """
-        batch, seq_len, _ = x.shape
-        q = self.wq_b(q_lora).view(batch, seq_len, self.num_heads, self.head_dim).float()
-        # The head gate is rounded to the model dtype, then scored in fp32
-        # (SGLang's `index_bf16_head_gate` for K3.1).
-        weights = (self.weights_proj(x) * self.num_heads**-0.5).float()
-        per_head = functional.relu(
-            torch.einsum("bqhd,bkd->bqhk", q, keys.float()) * self.softmax_scale
-        )
-        score = torch.einsum("bqhk,bqh->bqk", per_head, weights)
-        score = score.masked_fill(~valid, float("-inf"))
-        top = score.topk(self.index_topk, dim=-1).indices
+        top = self._score_and_topk(x, q_lora, keys, valid)
         keep = torch.zeros_like(valid).scatter_(-1, top, True)
         return keep & valid

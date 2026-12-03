@@ -236,15 +236,14 @@ if _TRITON_AVAILABLE:
 
     @triton.jit  # type: ignore[untyped-decorator]
     def _turbo_fused_attn_decode_kernel(  # type: ignore[no-untyped-def]
-        # Q / output
-        Q_ptr,
-        Out_ptr,
+        # Pre-rotated Q and rotated output
+        Q_rot_ptr,
+        Out_rot_ptr,
         # Compressed K/V storage (one layer slice each)
         packed_k_ptr,
         packed_v_ptr,
         radii_k_ptr,
         radii_v_ptr,
-        rotation_ptr,
         k_codebook_ptr,
         v_codebook_ptr,
         # Per-request
@@ -268,29 +267,14 @@ if _TRITON_AVAILABLE:
         NUM_Q_HEADS: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ) -> None:
-        """One program per (request, q_head). Reads compressed K/V tiles
-        directly from the pool, dequantizes them in registers using the
-        V2a codec body, and runs FlashAttention-2 online softmax over
-        them — never materializing bf16 K/V in HBM.
+        """One program per (request, q_head) running attention in rotated space.
 
-        Decode-only: assumes Q has exactly one token per request
-        (`total_q == batch_size`). The dispatcher gates on this; multi-
-        token Q (chunked prefill) routes through the V2a materialized
-        path.
-
-        Mirrors the structure of
-        `paged_attention.py:_paged_attention_decode_batched_kernel`
-        but with two changes:
-
-        1. K/V load is replaced by the V2a codec — unpack 4-bit nibbles,
-           Lloyd-Max codebook lookup, optional QJL nudge (K only),
-           multiply by `1/sqrt(head_dim)` and per-vector radius, then
-           inverse-rotate via `tl.dot` against the per-layer rotation
-           matrix's transpose. Same arithmetic as
-           `polar_dequantize_block` + `inverse_rotate`, fused.
-        2. Output is written to a packed `(total_q, num_q_heads,
-           head_dim)` buffer instead of the per-batch (B, ...) buffer
-           the paged decode kernel uses.
+        Because the per-layer rotation matrix R is orthogonal, `(q @ R) . k_rot`
+        equals `q . (k_rot @ R^T)` and `(sum_t p_t v_rot_t) @ R^T` equals
+        `sum_t p_t (v_rot_t @ R^T)`. Rotating Q once before launch and rotating
+        the output back once after launch eliminates both dense `(HEAD_DIM,
+        HEAD_DIM)` matmuls from every KV block iteration and frees 32 KB of
+        shared memory per block.
         """
         pid_req = tl.program_id(0)
         pid_qh = tl.program_id(1)
@@ -298,23 +282,13 @@ if _TRITON_AVAILABLE:
         kv_h = pid_qh // (NUM_Q_HEADS // NUM_KV_HEADS)
         seq_len = tl.load(seq_lens_ptr + pid_req)
 
-        # Decode-only contract: q_len == 1 per request, so the Q row for
-        # request pid_req is row pid_req in the packed Q tensor.
         out_row = pid_req
 
         d_offsets = tl.arange(0, HEAD_DIM)
-        q_ptrs = Q_ptr + out_row * q_stride_token + pid_qh * q_stride_head + d_offsets
-        q = tl.load(q_ptrs).to(tl.float32)
+        q_ptrs = Q_rot_ptr + out_row * q_stride_token + pid_qh * q_stride_head + d_offsets
+        q_rot = tl.load(q_ptrs).to(tl.float32)
 
-        # Load the per-layer rotation matrix once. Reused across every
-        # K-block iteration for both K and V dequant. At head_dim=128
-        # this is 32 KB bf16, comfortably within A10's 96 KB SMEM.
-        offs_d = tl.arange(0, HEAD_DIM)
-        rot_ptrs = rotation_ptr + offs_d[:, None] * HEAD_DIM + offs_d[None, :]
-        rotation_tile = tl.load(rot_ptrs)
-        rotation_t = tl.trans(rotation_tile)
-
-        # Online-softmax accumulators.
+        # Online-softmax accumulators in rotated basis.
         m_i = -float("inf")
         l_i = 0.0
         acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
@@ -329,7 +303,7 @@ if _TRITON_AVAILABLE:
             global_pos = block_index * BLOCK_SIZE + pos_in_block
             pos_mask = global_pos < seq_len
 
-            # ── Dequant K (3-bit Lloyd-Max + 1-bit QJL) ──
+            # Dequant K in rotated space (3-bit Lloyd-Max + 1-bit QJL).
             base_byte = block_id * packed_stride_block + kv_h * (HEAD_DIM // 2)
             byte_ptrs = (
                 base_byte
@@ -358,11 +332,9 @@ if _TRITON_AVAILABLE:
             high_val_k = high_val_k * radii_k_tile[:, None]
 
             rotated_k = tl.join(low_val_k, high_val_k).reshape(BLOCK_SIZE, HEAD_DIM)
-            rotated_k_bf16 = rotated_k.to(tl.bfloat16)
-            k_tile_f32 = tl.dot(rotated_k_bf16, rotation_t, allow_tf32=False)
 
-            # ── Scores: q · K row, scaled, with seq_len mask ──
-            scores = tl.sum(q[None, :] * k_tile_f32, axis=1) * softmax_scale
+            # Scores in rotated basis: (q @ R) . k_rot == q . (k_rot @ R^T).
+            scores = tl.sum(q_rot[None, :] * rotated_k, axis=1) * softmax_scale
             scores = tl.where(pos_mask, scores, -float("inf"))
 
             m_new = tl.maximum(m_i, tl.max(scores))
@@ -370,7 +342,7 @@ if _TRITON_AVAILABLE:
             scores_norm = tl.exp(scores - m_new)
             l_new = l_i * scale_factor + tl.sum(scores_norm)
 
-            # ── Dequant V (4-bit Lloyd-Max only) ──
+            # Dequant V in rotated space (4-bit Lloyd-Max only).
             bytes_v = tl.load(packed_v_ptr + byte_ptrs)
             bytes_v_u = bytes_v.to(tl.int32) & 0xFF
             low_nib_v = bytes_v_u & 0x0F
@@ -386,17 +358,14 @@ if _TRITON_AVAILABLE:
             high_val_v = high_val_v * radii_v_tile[:, None]
 
             rotated_v = tl.join(low_val_v, high_val_v).reshape(BLOCK_SIZE, HEAD_DIM)
-            rotated_v_bf16 = rotated_v.to(tl.bfloat16)
-            v_tile_f32 = tl.dot(rotated_v_bf16, rotation_t, allow_tf32=False)
 
-            # ── Online softmax accumulator update ──
-            acc = acc * scale_factor + tl.sum(scores_norm[:, None] * v_tile_f32, axis=0)
+            acc = acc * scale_factor + tl.sum(scores_norm[:, None] * rotated_v, axis=0)
             m_i = m_new
             l_i = l_new
 
-        out = acc / l_i
-        out_ptrs = Out_ptr + out_row * out_stride_token + pid_qh * out_stride_head + d_offsets
-        tl.store(out_ptrs, out.to(tl.bfloat16))
+        out_rot = acc / l_i
+        out_ptrs = Out_rot_ptr + out_row * out_stride_token + pid_qh * out_stride_head + d_offsets
+        tl.store(out_ptrs, out_rot.to(tl.bfloat16))
 
 
 def fused_materialize_packed_kv(
@@ -587,25 +556,25 @@ def fused_turbo_attention_decode(
     rotation = pool._rotation[layer_idx]
 
     sqrt_hd_inv = float(1.0 / (head_dim**0.5))
-    out = torch.empty_like(q)
+    q_rot = torch.matmul(q.to(rotation.dtype), rotation).contiguous()
+    out_rot = torch.empty_like(q_rot)
 
     grid = (batch_size, num_q_heads)
     _turbo_fused_attn_decode_kernel[grid](
-        q,
-        out,
+        q_rot,
+        out_rot,
         packed_k,
         packed_v,
         radii_k,
         radii_v,
-        rotation,
         pool._k_codebook,
         pool._v_codebook,
         block_tables,
         seq_lens,
-        q.stride(0),
-        q.stride(1),
-        out.stride(0),
-        out.stride(1),
+        q_rot.stride(0),
+        q_rot.stride(1),
+        out_rot.stride(0),
+        out_rot.stride(1),
         packed_k.stride(0),
         radii_k.stride(0),
         block_tables.shape[1],
@@ -618,4 +587,4 @@ def fused_turbo_attention_decode(
         HEAD_DIM=head_dim,
         num_warps=4,
     )
-    return out
+    return torch.matmul(out_rot, rotation.transpose(-1, -2)).to(q.dtype)

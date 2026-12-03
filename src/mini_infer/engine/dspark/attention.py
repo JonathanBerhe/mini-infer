@@ -76,8 +76,8 @@ class DSparkAttention(nn.Module):
         self.k_proj = nn.Linear(hidden_size, num_key_value_heads * head_dim, bias=False)
         self.v_proj = nn.Linear(hidden_size, num_key_value_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(num_attention_heads * head_dim, hidden_size, bias=False)
-        self.q_norm = RMSNorm(head_dim, eps=rms_norm_eps)
-        self.k_norm = RMSNorm(head_dim, eps=rms_norm_eps)
+        self.q_norm = RMSNorm(head_dim, eps=rms_norm_eps, fused=True)
+        self.k_norm = RMSNorm(head_dim, eps=rms_norm_eps, fused=True)
 
     def forward(
         self,
@@ -92,31 +92,28 @@ class DSparkAttention(nn.Module):
         q = self.q_proj(hidden_states).view(bsz, q_len, self.num_attention_heads, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
 
-        k_ctx = self.k_proj(target_hidden_states)
-        k_noise = self.k_proj(hidden_states)
-        v_ctx = self.v_proj(target_hidden_states)
-        v_noise = self.v_proj(hidden_states)
-        k = torch.cat([k_ctx, k_noise], dim=1).view(
-            bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
-        )
-        v = torch.cat([v_ctx, v_noise], dim=1).view(
-            bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
-        )
+        kv_in = torch.cat([target_hidden_states, hidden_states], dim=1)
+        k = self.k_proj(kv_in).view(bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim)
+        v = self.v_proj(kv_in).view(bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim)
         k = self.k_norm(k).transpose(1, 2)
         v = v.transpose(1, 2)
 
         cos, sin = position_embeddings
         q, k = apply_dspark_rotary_pos_emb(q, k, cos, sin)
 
+        attn_mask: torch.Tensor | None = None
         if past_key_values is not None:
             k, v = past_key_values.update(self.layer_idx, k, v)
-
-        if self.num_key_value_groups > 1:
-            k = k.repeat_interleave(self.num_key_value_groups, dim=1)
-            v = v.repeat_interleave(self.num_key_value_groups, dim=1)
+            attn_mask = past_key_values.static_attn_mask()
 
         attn_output = functional.scaled_dot_product_attention(
-            q, k, v, attn_mask=None, is_causal=False, scale=self.scaling
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            is_causal=False,
+            scale=self.scaling,
+            enable_gqa=(self.num_key_value_groups > 1),
         )
         attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, -1)
         out: torch.Tensor = self.o_proj(attn_output)

@@ -21,6 +21,7 @@ from mini_infer.engine.dspark.proposal import confident_prefix_length
 from mini_infer.engine.dspark.sampling import (
     logits_to_probs,
 )
+from mini_infer.engine.dspark.verify_scheduler import CapacityCurve
 from mini_infer.engine.proposer import (
     DraftState,
     DraftStats,
@@ -59,10 +60,8 @@ def propose_block(
     cfg = drafter.cfg
     block_size = cfg.block_size
     device = context.device
-    draft_input_ids = torch.full(
-        (1, block_size), cfg.mask_token_id, dtype=torch.long, device=device
-    )
-    draft_input_ids[0, 0] = anchor
+    draft_ids_list = [anchor] + [cfg.mask_token_id] * (block_size - 1)
+    draft_input_ids = torch.tensor([draft_ids_list], dtype=torch.long, device=device)
 
     # One span of positions, ctx_len + block_size long: the injected context, then the
     # block. RoPE rotates keys over all of it and queries over the tail (ADR-027 point 4).
@@ -70,6 +69,7 @@ def propose_block(
     position_ids = torch.arange(
         cache_len, start + block_size, device=device, dtype=torch.long
     ).unsqueeze(0)
+    greedy = temperature < 1e-5
 
     with torch.inference_mode():
         block_hidden = drafter.forward_backbone(
@@ -86,8 +86,14 @@ def propose_block(
             base_logits,
             first_prev_token_ids=draft_input_ids[:, 0],
             temperature=temperature,
+            need_logits=not greedy,
         )
-        draft_probs = logits_to_probs(corrected_logits, temperature)
+        # Greedy verification compares argmax values directly and never reads `draft_probs`.
+        draft_probs = (
+            torch.empty((1, 0, 0), dtype=torch.float32, device=device)
+            if greedy
+            else logits_to_probs(corrected_logits, temperature)
+        )
         confidence = drafter.predict_confidence_step(
             hidden,
             prev_token_ids=torch.cat([draft_input_ids[:, :1], sampled[:, :-1]], dim=1),
@@ -142,11 +148,17 @@ class DSparkSpec:
     costs `len(target_layer_ids) * hidden_size * dtype_bytes`, so a 1024-token prompt
     costs ~26 MB per request at Qwen3-4B shapes (5 taps, hidden 2560, bf16). After the
     first verify, the buffer holds at most `block_size + 1` rows.
+
+    `capacity` turns on the batch-global verify-length scheduler (ADR-061). Each
+    step, after admission, it cuts every proposal to the length that maximizes
+    the expected tokens per second of the step, against this profiled forward
+    time. None keeps every proposal at the length that the threshold gives.
     """
 
     drafter: Qwen3DSparkDrafter
     confidence_threshold: float = 0.0
     max_spec_prompt_tokens: int = 1024
+    capacity: CapacityCurve | None = None
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.confidence_threshold <= 1.0:
@@ -157,6 +169,11 @@ class DSparkSpec:
             raise ValueError(
                 "confidence_threshold > 0 requires a drafter with a confidence head; "
                 "this checkpoint has enable_confidence_head=False"
+            )
+        if self.capacity is not None and self.drafter.confidence_head is None:
+            raise ValueError(
+                "the verify-length scheduler (capacity) requires a drafter with a "
+                "confidence head; this checkpoint has enable_confidence_head=False"
             )
         if self.max_spec_prompt_tokens < 1:
             raise ValueError(

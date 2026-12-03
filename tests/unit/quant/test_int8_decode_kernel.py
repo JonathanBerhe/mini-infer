@@ -184,7 +184,7 @@ def test_other_tiles_give_the_same_result(
 @pytest.mark.parametrize(
     ("rows", "k_dim", "why"),
     [
-        (65, 512, "more rows than the decode kernel takes"),
+        (513, 512, "more rows than the tiled kernel takes"),
         (2, 1088, "a K the tile does not divide"),
     ],
 )
@@ -196,9 +196,10 @@ def test_other_shapes_dequantize_and_run_the_plain_matmul(
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
 
     def no_kernel(*args, **kwargs):  # type: ignore[no-untyped-def]
-        raise AssertionError(f"the split-K kernel ran for {why}")
+        raise AssertionError(f"a fused kernel ran for {why}")
 
     monkeypatch.setattr(int8_kernel, "_decode_split_k", no_kernel)
+    monkeypatch.setattr(int8_kernel, "_tiled_w8a16", no_kernel)
     layer = _layer(256, k_dim, bias=True, dtype=dtype, device=device)
     x = torch.randn(rows, k_dim, dtype=dtype, device=device)
     got = int8_kernel.fused_w8a16_linear(x, layer.weight, layer.scales, layer.bias)

@@ -304,3 +304,25 @@ def test_mixed_rejects_bad_q_lens_shape():
             jnp.ones((3,), dtype=jnp.int32),  # wrong num_seqs
             interpret=True,
         )
+
+
+def test_mixed_multi_q_block_gqa_with_decode_and_inactive_slots():
+    # q_per_kv=7 chooses bq=64, so max_q_len=140 splits into 3 query blocks.
+    # Decode (q_len=1) and inactive (q_len=0) slots must skip extra blocks and
+    # keep all padded rows at exact zero.
+    got, ref = _run_mixed(
+        _make_mixed(
+            [140, 1, 0, 70],
+            num_heads=14,
+            num_kv_heads=2,
+            head_dim=16,
+            page_size=16,
+            max_pages=12,
+            seed=13,
+        )
+    )
+    assert np.all(got[1, 1:] == 0.0)
+    assert np.all(got[2] == 0.0)
+    assert np.all(got[3, 70:] == 0.0)
+    assert _cosine(got, ref) > 0.9999
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)

@@ -16,6 +16,7 @@ oracle for any future fast kernel.
 from __future__ import annotations
 
 import torch
+from torch.nn import functional
 
 
 def mla_packed_attention_forward(
@@ -26,6 +27,9 @@ def mla_packed_attention_forward(
     cu_seqlens_k: torch.Tensor,
     softmax_scale: float,
     dsa_topk: list[torch.Tensor] | None = None,
+    *,
+    cu_seqlens_q_list: list[int] | None = None,
+    cu_seqlens_k_list: list[int] | None = None,
 ) -> torch.Tensor:
     """Per-request causal SDPA with asymmetric V head_dim.
 
@@ -62,12 +66,22 @@ def mla_packed_attention_forward(
         )
     batch_size = cu_seqlens_q.shape[0] - 1
     out = torch.empty(q.shape[0], q.shape[1], v.shape[2], dtype=q.dtype, device=q.device)
+    cu_q = (
+        cu_seqlens_q_list
+        if cu_seqlens_q_list is not None
+        else [int(x) for x in cu_seqlens_q.tolist()]
+    )
+    cu_k = (
+        cu_seqlens_k_list
+        if cu_seqlens_k_list is not None
+        else [int(x) for x in cu_seqlens_k.tolist()]
+    )
 
     for batch_idx in range(batch_size):
-        q_start = int(cu_seqlens_q[batch_idx])
-        q_end = int(cu_seqlens_q[batch_idx + 1])
-        k_start = int(cu_seqlens_k[batch_idx])
-        k_end = int(cu_seqlens_k[batch_idx + 1])
+        q_start = cu_q[batch_idx]
+        q_end = cu_q[batch_idx + 1]
+        k_start = cu_k[batch_idx]
+        k_end = cu_k[batch_idx + 1]
         q_len = q_end - q_start
         k_len = k_end - k_start
         if q_len == 0:
@@ -81,7 +95,45 @@ def mla_packed_attention_forward(
         q_b = q[q_start:q_end]
         k_b = k[k_start:k_end]
         v_b = v[k_start:k_end]
-        # fp32 attention math for numerical stability.
+        qk_dim = q_b.shape[2]
+        v_dim = v_b.shape[2]
+        # Dense CUDA bf16/fp16 path: pad V to qk_dim so PyTorch SDPA runs FlashAttention.
+        if (
+            dsa_topk is None
+            and q.is_cuda
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and qk_dim >= v_dim
+        ):
+            q_4d = q_b.transpose(0, 1).unsqueeze(0)
+            k_4d = k_b.transpose(0, 1).unsqueeze(0)
+            v_pad = functional.pad(v_b, (0, qk_dim - v_dim)) if qk_dim > v_dim else v_b
+            v_4d = v_pad.transpose(0, 1).unsqueeze(0)
+            if q_len == k_len:
+                sdpa_out = functional.scaled_dot_product_attention(
+                    q_4d, k_4d, v_4d, is_causal=True, scale=softmax_scale
+                )
+            else:
+                q_offset = k_len - q_len
+                q_abs_positions = torch.arange(q_len, device=q.device) + q_offset
+                k_positions = torch.arange(k_len, device=q.device)
+                valid_mask = k_positions[None, :] <= q_abs_positions[:, None]
+                sdpa_out = functional.scaled_dot_product_attention(
+                    q_4d, k_4d, v_4d, attn_mask=valid_mask, scale=softmax_scale
+                )
+            out[q_start:q_end] = sdpa_out[0, :, :, :v_dim].transpose(0, 1)
+            continue
+        if dsa_topk is not None:
+            from mini_infer.cache.dsa_sparse_kernel import (
+                dsa_sparse_prefill_triton,
+                supports_dsa_sparse_kernel,
+            )
+
+            if supports_dsa_sparse_kernel(q.device):
+                out[q_start:q_end] = dsa_sparse_prefill_triton(
+                    q_b, k_b, v_b, dsa_topk[batch_idx], None, softmax_scale
+                )
+                continue
+        # fp32 attention math for CPU reference and fallback.
         scores = torch.einsum("qhd,khd->qhk", q_b.float(), k_b.float()) * softmax_scale
         # DSA sparse mask: keep only the indexer-selected keys per query
         # (-inf elsewhere), broadcast over heads, before the causal mask.

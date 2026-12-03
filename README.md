@@ -13,7 +13,7 @@ mini-infer has these features:
 * A paged KV cache (the attention memory, stored in fixed-size blocks), with prefix caching and chunked prefill.
 * An HTTP server that is compatible with the OpenAI Completions API, with SSE streaming.
 * INT8 weight quantization, and KV-cache quantization in FP8, NVFP4, and TurboQuant (3-bit and 4-bit).
-* Tensor parallelism across GPUs, and separate workers for prefill and decode.
+* Tensor parallelism across GPUs and Google TPUs, and separate workers for prefill and decode.
 * Speculative decoding with a draft model, and DSpark (a drafter that proposes a block of tokens at a time). DSpark also works with many requests in flight.
 * Custom kernels for NVIDIA GPUs (Triton), Google TPUs (Pallas), and AWS Trainium (NKI). Other devices use a PyTorch reference path.
 
@@ -21,29 +21,42 @@ Benchmark results are in [docs/benchmarks/](docs/benchmarks/). Design decisions 
 
 ## Performance
 
-Each model below ran on one NVIDIA H100 and one B200, on `main` on 2026-11-05. Each request has a 1,024-token prompt of real text and up to 128 output tokens, with bf16 weights and greedy sampling.
+Each model below ran on one NVIDIA H100 and one B200 on 2026-12-03. Each request has a 1,024-token prompt of real text and up to 128 output tokens, with bf16 weights and greedy sampling.
 
 - TTFT (time to first token) and decode speed are for one request at a time.
 - Throughput is the total output speed of 16 requests that start together, prefill included.
 
-Each cell shows H100 / B200. The [report](docs/benchmarks/2026-11-05-model-metrics.md) has the method, more columns and the command that reproduces the numbers. The speedup of each optimization is in [docs/benchmarks](docs/benchmarks/README.md).
+Each cell shows H100 / B200. The [2026-12-03 report](docs/benchmarks/2026-12-03-model-metrics.md) has the method, gains vs the [2026-11-05 baseline](docs/benchmarks/2026-11-05-model-metrics.md), and the command that reproduces the numbers. The speedup of each kernel optimization is in [docs/benchmarks](docs/benchmarks/README.md) and the [GPU optimization report](docs/benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
 
 | Model | Path | TTFT (ms) | Decode (tok/s) | Throughput, 16 requests (tok/s) |
 |---|---|---|---|---|
-| Qwen2.5-7B | Paged, FlashInfer, CUDA graphs | 40 / 29 | 155 / 297 | 1,365 / 2,738 |
-| Qwen3-8B | Paged, FlashInfer, CUDA graphs | 44 / 33 | 143 / 244 | 1,230 / 2,357 |
-| Llama 3.1 8B | Paged, FlashInfer, CUDA graphs | 48 / 34 | 147 / 276 | 1,313 / 2,668 |
-| Mistral 7B v0.3 | Paged, FlashInfer, CUDA graphs | 46 / 33 | 158 / 287 | 1,358 / 2,682 |
-| Gemma 3 1B | Paged, FlashInfer, no graph (sliding window) | 155 / 77 | 40 / 84 | 542 / 1,088 |
-| Gemma 4 31B | Paged, torch attention, no graph | out of memory / 284 | - / 28 | - / 67 |
-| Mixtral 8x7B | Paged, FlashInfer, CUDA graphs | does not fit / 127 | - / 99 | - / 547 |
-| DeepSeek-V2-Lite | Paged, torch attention (MLA), no graph | 590 / 416 | 25 / 36 | 66 / 86 |
-| Qwen3.8-27B | Own cache, decode graph | 217 / 144 | 33 / 50 | 271 / 410 |
-| Nemotron 3.5 Lightning 30B-A3B | Own cache, decode graph | 92 / 61 | 66 / 87 | 457 / 673 |
-| Kimi Linear 48B-A3B | Own cache, no graph | does not fit / 3,375 | - / 2.1 | - / 14 |
-| DeepSeek-V4-Flash | 2x B200, tensor parallel, decode graph | - / 226 | - / 29.5 | - / 240 |
+| Qwen2.5-7B | Paged, FlashInfer, CUDA graphs | 37 / 28 | 164 / 300 | 1,598 / 2,890 |
+| Qwen3-8B | Paged, FlashInfer, CUDA graphs | 44 / 34 | 151 / 245 | 1,432 / 2,343 |
+| Llama 3.1 8B | Paged, FlashInfer, CUDA graphs | 43 / 35 | 163 / 272 | 1,558 / 2,601 |
+| Mistral 7B v0.3 | Paged, FlashInfer, CUDA graphs | 44 / 33 | 171 / 287 | 1,601 / 2,690 |
+| Gemma 3 1B | Paged, FlashInfer, multi-window CUDA graphs | 21 / 17 | 539 / 584 | 5,564 / 6,963 |
+| Gemma 4 31B | Paged, FlashInfer + 512-dim Triton, CUDA graphs | out of memory / 118 | - / 77 | - / 665 |
+| Mixtral 8x7B | Paged, FlashInfer, CUDA graphs | does not fit / 131 | - / 99 | - / 541 |
+| DeepSeek-V2-Lite | Paged, absorbed MLA + Flash SDPA, no graph | 211 / 109 | 28 / 57 | 377 / 742 |
+| Qwen3.8-27B | Own cache, Triton GDN, decode graph | 160 / 120 | 43 / 71 | 353 / 534 |
+| Nemotron 3.5 Lightning 30B-A3B | Own cache, Triton Mamba-2, decode graph | 74 / 54 | 117 / 152 | 615 / 869 |
+| Kimi Linear 48B-A3B | Own cache, Triton KDA, decode graph | does not fit / 126 | - / 133 | - / 571 |
+| DeepSeek-V4-Flash | 2x B200, tensor parallel, decode graph | - / 182 | - / 30.7 | - / 269 |
 
 Not measured, because they need more GPUs than this setup or a streaming multi-GPU loader: Kimi K3 and K3.1 Pro (2.8T), Inkling (975B), GLM-5.2 and GLM-5.3 (753B), MiniMax-M3 (428B), DeepSeek-V4-Pro, DeepSeek-V3 and Kimi-K2. The report lists the reason for each.
+
+### Google Cloud TPU
+
+The runs below used native TorchTPU (`torch_tpu`), Pallas paged attention (`tpu_pallas`), and static shape buckets (`torch.compile(backend="tpu")`) on Spot Google Cloud TPUs in bf16. The backend supports sliding-window attention, absorbed MLA, static-shape MoE dispatch, hybrid state-cache decode, and async `DeviceTokens`. Full tables, page-size sweeps, and XProf traces are in [docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md](docs/benchmarks/2026-11-29-torchtpu-v5e-v6e.md) and [docs/benchmarks/2026-12-02-torchtpu-model-coverage.md](docs/benchmarks/2026-12-02-torchtpu-model-coverage.md).
+
+| Model | Hardware | Context | Batch 1 (tok/s) | Batch 16 (tok/s) | Batch 32 (tok/s) |
+|---|---|---|---|---|---|
+| Qwen2.5-0.5B | 1x TPU v5e (`v5litepod-1`, `bs=16`) | Short | 393.7 | 5,169.2 | 7,338.7 |
+| Gemma 3 1B (SWA + full) | 1x TPU v5e (`v5litepod-1`, `bs=16`) | Short | 223.3 | 3,549.4 | 6,966.4 |
+| Qwen2.5-0.5B | 1x TPU v6e (`v6e-1`, `bs=128`) | 1,024 / 2,048 | 168.1 / 166.7 | 1,554.2 / 1,137.2 | 2,351.2 / 1,427.7 |
+| Qwen2.5-7B | 4x TPU v5e (`v5litepod-4`, `TP=4`, `bs=16`) | Short | 180.2 | 2,602.6 | 4,620.0 |
+| Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | Short | 145.5 | 3,003.5 | 5,928.2 |
+| Qwen2.5-7B | 4x TPU v6e (`v6e-4`, `TP=4`, `bs=128`) | 1,024 / 2,048 | 145.5 / 144.5 | 2,935.8 / 2,305.1 | 4,423.5 / 3,017.9 |
 
 ## Quickstart
 
@@ -71,7 +84,7 @@ In a second shell, send a request to the server:
 curl -N http://localhost:8000/v1/completions -H 'Content-Type: application/json' -d '{"model":"qwen","prompt":"The capital of France is","max_tokens":8,"stream":true}'
 ```
 
-The engine selects the device automatically: CUDA, then MPS, then CPU.
+The engine selects the device automatically: CUDA, then TPU, then MPS, then CPU.
 
 ## Supported models
 
@@ -135,9 +148,10 @@ finally:
 | `kv_quant` | `attention_backend` | KV size vs bf16 | Hardware |
 |---|---|---|---|
 | `None` (default) | `flash_attn` or `flashinfer` | 100% | All CUDA GPUs |
-| `turbo4` | `flash_attn` | 38% | A10, A100 |
-| `turbo3` | `flash_attn` | 26% | A10, A100 |
-| `fp8` | `flashinfer` | 50% | H100, H200 |
+| `None` | `tpu_pallas` (`heads_first`) | 100% | Google TPU v5e, v6e |
+| `turbo4` | `flash_attn` or Triton | 38% | All CUDA GPUs |
+| `turbo3` | `flash_attn` or Triton | 26% | All CUDA GPUs |
+| `fp8` | `flashinfer` (with CUDA graphs) | 50% | H100, H200, B200 |
 | `nvfp4` | `flashinfer` | 28% | B200 |
 
 ### HTTP server
@@ -147,6 +161,10 @@ The `/v1/completions` endpoint supports a subset of the OpenAI Completions API. 
 * `MINI_INFER_MODEL`: the Hugging Face model ID. The default is `Qwen/Qwen2.5-0.5B-Instruct`.
 * `MINI_INFER_USE_PD=1`: use separate prefill and decode workers.
 * `MINI_INFER_PD_MODE`: `serial` or `parallel`.
+* `MINI_INFER_PREFIX_CACHE=1`: reuse the KV blocks of an earlier prompt with the same start.
+* `MINI_INFER_KV_EVENTS_ENDPOINT`: publish KV-cache events for a KV-cache-aware router, such as the llm-d router.
+
+The server also has `/health`, `/metrics` (with vLLM's metric names) and `/v1/models`. [docs/llm-d.md](docs/llm-d.md) tells how to run mini-infer behind the llm-d router.
 
 ```bash
 MINI_INFER_MODEL="Qwen/Qwen2.5-7B-Instruct" uv run python -m mini_infer.api.server

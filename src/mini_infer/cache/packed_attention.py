@@ -20,8 +20,12 @@ import math
 
 import torch
 
+from mini_infer.backends.tpu.torchtpu_ops import (
+    supports_torchtpu_pallas_ops,
+    tpu_pallas_packed_attention_forward,
+)
 from mini_infer.cache.paged_kv_cache import PagedKVCache
-from mini_infer.device import is_cuda_device, require_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device, require_cuda_device
 
 try:
     from flash_attn import flash_attn_varlen_func
@@ -64,6 +68,13 @@ def effective_attention_backend(
         and kv_quant in (None, "fp8", "nvfp4")
     ):
         return "flashinfer"
+    if (
+        requested in ("tpu_pallas", "flash_attn")
+        and is_tpu_device(device)
+        and kv_quant is None
+        and supports_torchtpu_pallas_ops(device)
+    ):
+        return "tpu_pallas"
     if supports_packed_kernel(device):
         return "flash_attn"
     return "torch"
@@ -167,37 +178,66 @@ def packed_attention_forward(
     # gate because FlashInfer is independent of flash-attn — Blackwell
     # builds ship without flash-attn (no torch-2.6 wheel) but FlashInfer
     # still works.
-    from mini_infer.cache.flashinfer_backend import (
-        flashinfer_attention_forward,
-        supports_flashinfer_backend,
-    )
-
+    # FlashInfer and FlashAttention 2 support head_dim up to 256.
+    # Layers with head_dim > 256 (for example Gemma 4 global layers with
+    # head_dim=512) fall through to wide_head_attention or packed_attention_torch
+    # while smaller-head layers in the same model stay on FlashInfer.
+    head_dim = q.shape[2]
     if (
-        cache._pool.attention_backend == "flashinfer"
-        and supports_flashinfer_backend(q.device)
+        head_dim <= 256
+        and cache._pool.attention_backend == "flashinfer"
         and cache._pool.kv_quant in (None, "fp8", "nvfp4")
     ):
-        return flashinfer_attention_forward(
+        from mini_infer.cache.flashinfer_backend import (
+            flashinfer_attention_forward,
+            supports_flashinfer_backend,
+        )
+
+        if supports_flashinfer_backend(q.device):
+            return flashinfer_attention_forward(
+                q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
+            )
+
+    # TorchTPU Pallas paged-attention backend (ADR-060). Runs both full causal
+    # and sliding-window layers directly on the heads-first KV pool.
+    if (
+        cache._pool.attention_backend in ("tpu_pallas", "flash_attn")
+        and is_tpu_device(q.device)
+        and cache._pool.kv_quant is None
+        and cache._pool.kv_layout == "heads_first"
+        and supports_torchtpu_pallas_ops(q.device)
+    ):
+        return tpu_pallas_packed_attention_forward(
             q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
         )
 
-    if supports_packed_kernel(q.device):
+    if (
+        head_dim > 256
+        and cache._pool.kv_quant is None
+        and (cache.static_step is not None or q.shape[0] == cu_seqlens_q.shape[0] - 1)
+    ):
+        from mini_infer.cache.wide_head_attention import (
+            supports_wide_head_attention,
+            wide_head_paged_attention_forward,
+        )
+
+        if supports_wide_head_attention(q.device, head_dim, cache._pool.block_size):
+            return wide_head_paged_attention_forward(
+                q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
+            )
+
+    if (
+        head_dim <= 256
+        and window is None
+        and cache._pool.kv_quant == "turbo3"
+        and q.shape[0] == cu_seqlens_q.shape[0] - 1
+    ):
         from mini_infer.cache.turbo_kernel import (
             fused_turbo_attention_decode,
             supports_fused_attn_kernel,
         )
 
-        block_size = cache._pool.block_size
-        # Fully-fused TurboQuant attention path: only fires for turbo3
-        # decode-only batches (one Q token per request). Reads compressed
-        # K/V directly, dequants in registers, runs online softmax — never
-        # materializes bf16 K/V in HBM. Multi-token Q (chunked prefill)
-        # falls through to the V2a materialized path below.
-        if (
-            cache._pool.kv_quant == "turbo3"
-            and supports_fused_attn_kernel(q.device)
-            and q.shape[0] == cu_seqlens_q.shape[0] - 1
-        ):
+        if supports_fused_attn_kernel(q.device):
             seq_lens = cache.seq_lens_tensor(q.device)
             block_tables = cache.block_table_padded(q.device)
             return fused_turbo_attention_decode(
@@ -208,6 +248,9 @@ def packed_attention_forward(
                 block_tables=block_tables,
                 softmax_scale=softmax_scale,
             )
+
+    if head_dim <= 256 and supports_packed_kernel(q.device):
+        block_size = cache._pool.block_size
         # Paged FA varlen reads K/V directly from bf16 pool storage; not
         # compatible with compressed (TurboQuant) storage. Compressed always
         # routes through the materialized path which knows how to dequant.
@@ -308,6 +351,54 @@ def packed_attention_torch(
         q_b = q[q_start:q_end]
         k_b = k[k_start:k_end]
         v_b = v[k_start:k_end]
+
+        # On CUDA with bf16/fp16 and no custom block_mask or sliding window
+        # (for example Gemma 4 global head_dim=512 layers), use PyTorch SDPA
+        # with enable_gqa so attention avoids materializing fp32 (Q, H, K)
+        # score tensors and KV repeat_interleave copies.
+        if (
+            block_mask is None
+            and window is None
+            and q_b.is_cuda
+            and q_b.dtype in (torch.bfloat16, torch.float16)
+        ):
+            q_4d = q_b.transpose(0, 1).unsqueeze(0)
+            k_4d = k_b.transpose(0, 1).unsqueeze(0)
+            v_4d = v_b.transpose(0, 1).unsqueeze(0)
+            if q_len == 1:
+                sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    scale=softmax_scale,
+                    is_causal=False,
+                    enable_gqa=(group_size > 1),
+                )
+            elif q_len == k_len:
+                sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    scale=softmax_scale,
+                    is_causal=True,
+                    enable_gqa=(group_size > 1),
+                )
+            else:
+                q_offset = k_len - q_len
+                q_abs_positions = torch.arange(q_len, device=q.device) + q_offset
+                k_positions = torch.arange(k_len, device=q.device)
+                allowed = k_positions[None, :] <= q_abs_positions[:, None]
+                sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    attn_mask=allowed,
+                    scale=softmax_scale,
+                    enable_gqa=(group_size > 1),
+                )
+            out[q_start:q_end] = sdpa_out[0].transpose(0, 1)
+            continue
+
         if group_size > 1:
             k_b = k_b.repeat_interleave(group_size, dim=1)
             v_b = v_b.repeat_interleave(group_size, dim=1)

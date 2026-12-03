@@ -59,12 +59,12 @@ class Gemma4DecoderLayer(nn.Module):
         attention_k_eq_v: bool,
     ) -> None:
         super().__init__()
-        self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, fused=True)
         # Per-head Q/K/V norms. q_norm and k_norm are scaled (init=ones);
         # v_norm has no learnable weight (`with_scale=False`).
-        q_norm = RMSNorm(head_dim, eps=rms_norm_eps)
-        k_norm = RMSNorm(head_dim, eps=rms_norm_eps)
-        v_norm = RMSNorm(head_dim, eps=rms_norm_eps, with_scale=False)
+        q_norm = RMSNorm(head_dim, eps=rms_norm_eps, fused=True)
+        k_norm = RMSNorm(head_dim, eps=rms_norm_eps, fused=True)
+        v_norm = RMSNorm(head_dim, eps=rms_norm_eps, with_scale=False, fused=True)
         self.self_attn = GroupedQueryAttention(
             hidden_size=hidden_size,
             num_q_heads=num_q_heads,
@@ -80,10 +80,10 @@ class Gemma4DecoderLayer(nn.Module):
             attention_k_eq_v=attention_k_eq_v,
             v_norm=v_norm,
         )
-        self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.pre_feedforward_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, fused=True)
+        self.pre_feedforward_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, fused=True)
         self.mlp = GeGLU(hidden_size, intermediate_size)
-        self.post_feedforward_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.post_feedforward_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps, fused=True)
         # Per-layer learnable scalar applied at the end of the block. The
         # checkpoint ships this as a buffer of shape (1,); HF registers it
         # the same way (`register_buffer("layer_scalar", torch.ones(1))`).

@@ -29,12 +29,12 @@ cuda = [
     # FlashInfer paged-attention kernels; CUDA-only, import-guarded.
     "flashinfer-python>=0.6.10rc1",
 ]
-# TPU-only extra for the JAX/Pallas backend (src/mini_infer/backends/tpu).
+# TPU-only extra for the Pallas backend (`src/mini_infer/backends/tpu`).
 # Plain `jax`, NOT `jax[tpu]`: plain JAX runs Pallas kernels in interpret mode
-# on CPU (pallas_call(..., interpret=True)), which is enough to develop and
-# parity-test the kernels with no TPU hardware. Imports of `jax` in the codebase
-# are try/except guarded so the base (non-TPU) install still imports. Real TPU
-# execution needs `jax[tpu]` installed separately on a TPU host.
+# on CPU (`pallas_call(..., interpret=True)`), which tests kernel math with no
+# TPU hardware. Imports of `jax` and `torch_tpu` are try/except guarded so the
+# base install imports everywhere. Real TPU execution installs `torch_tpu`
+# (from PyTorch's CPU wheel index) alongside `jax[tpu]` on the TPU host.
 tpu = [
     "jax>=0.4",
 ]
@@ -43,6 +43,13 @@ tpu = [
 # are try/except guarded and fall back to PythonFSMBackend.
 structured = [
     "xgrammar>=0.1.18",
+]
+# KV-cache events for a KV-cache-aware router such as llm-d
+# (src/mini_infer/api/kv_events_publisher.py, MINI_INFER_KV_EVENTS_ENDPOINT).
+# Imports are guarded, so the base install still serves without them.
+kv-events = [
+    "pyzmq>=26",
+    "msgpack>=1.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -69,6 +76,9 @@ dev = [
     # The reference that the tests compare the Kimi fast tokenizer with
     # (tests/unit/engine/test_hub_tokenizers.py). The library itself does not import it.
     "tiktoken>=0.7",
+    # The kv-events extra, so the KV-event publisher tests run in CI.
+    "pyzmq>=26",
+    "msgpack>=1.0",
 ]
 
 [tool.ruff]
@@ -87,12 +97,18 @@ select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
 "src/mini_infer/quant/int8_kernel.py" = ["N803"]
 "src/mini_infer/models/deepseek_v4/hc_sinkhorn_kernel.py" = ["N803"]
 "src/mini_infer/models/qwen/gdn_decode_kernel.py" = ["N803"]
+"src/mini_infer/models/qwen/gdn_prefill_kernel.py" = ["N803"]
+"src/mini_infer/models/nemotron_h/mamba2_decode_kernel.py" = ["N803"]
+"src/mini_infer/models/nemotron_h/mamba2_prefill_kernel.py" = ["N803"]
 "src/mini_infer/models/blocks/moe/fp8_grouped_kernel.py" = ["N803"]
 "src/mini_infer/models/blocks/moe/fp4_grouped_kernel.py" = ["N803"]
 "src/mini_infer/models/blocks/partial_rope_kernel.py" = ["N803"]
 "src/mini_infer/models/blocks/rms_norm_kernel.py" = ["N803"]
 "src/mini_infer/models/blocks/rope_write_kernel.py" = ["N803"]
 "src/mini_infer/models/blocks/silu_mul_kernel.py" = ["N803"]
+"src/mini_infer/models/blocks/kda_kernel.py" = ["N803"]
+"src/mini_infer/cache/wide_head_attention.py" = ["N803"]
+"src/mini_infer/cache/dsa_sparse_kernel.py" = ["N803"]
 # Gluon kernels also name their constexpr locals in uppercase and build
 # buffer shapes by list concatenation, which the Gluon frontend parses. A
 # Gluon aggregate's constructor is a method without `self`.
@@ -121,12 +137,17 @@ module = ["flash_attn", "flash_attn.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
+# msgpack ships no type information.
+[[tool.mypy.overrides]]
+module = ["msgpack"]
+ignore_missing_imports = true
+
 # JAX/Pallas is the optional TPU backend SDK (the `tpu` extra). Treated like
 # triton/flash_attn: an import-guarded accelerator dependency whose kernel DSL
 # (jax.experimental.pallas) we do not type-check against. Skipping it also lets
 # the `jax = None` fallback bindings type-check on non-JAX installs.
 [[tool.mypy.overrides]]
-module = ["jax", "jax.*"]
+module = ["jax", "jax.*", "torch_tpu", "torch_tpu.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
@@ -151,4 +172,5 @@ markers = [
     "requires_model: requires downloading a real HF model (~1GB); runs locally, skipped in CI",
     "large_model: needs a multi-GB checkpoint and as much RAM; skipped unless --run-large-models is passed",
     "requires_cuda: requires a CUDA GPU (e.g. for Triton kernels); skipped in CI and on MPS/CPU",
+    "requires_tpu: requires a Google Cloud TPU with TorchTPU; skipped in CI and on non-TPU hosts",
 ]

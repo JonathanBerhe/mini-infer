@@ -299,13 +299,14 @@ two implementations behind one dispatcher.
   `eps = 1e-6`. The numerical oracle and the CPU / MPS path. See
   ADR-014 for the original transcription decision.
 - `hc_split_sinkhorn_triton` (`deepseek_v4/hc_sinkhorn_kernel.py`): fused
-  Triton kernel, CUDA fast path. One launch replaces ~50 PyTorch op
-  dispatches per call; measured ~14x per-call latency reduction on
-  L40S at V4's `hc=4, iters=20`. Restored to kernel form because the
-  reference itself is a kernel. The Sinkhorn loop uses a scale-vector
-  formulation (loop carries 1D vectors, not the matrix) to dodge a
-  Triton 3.1 compiler crash on reductions over loop-carried tiles;
-  ADR-018 records the bisect and the parity contract.
+  Triton kernel, CUDA fast path. One launch replaces about 50 PyTorch op
+  dispatches per call. On Triton 3.8 it runs the direct Sinkhorn loop, while
+  keeping the scale-vector fallback for Triton 3.1 (ADR-018).
+  `HyperConnections` applies the mixing with batched matmuls, and HCA
+  attention plus `LightningIndexer` chunk long prefills with O(N) bit-packed
+  top-k tie breaking so T=8k HCA fits in 1.92 GiB and T=16k Indexer fits in
+  1.51 GiB on H100. See
+  [2026-12-02-nvidia-gpu-kernel-optimizations.md](../benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
 
 ### The block
 

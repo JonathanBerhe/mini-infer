@@ -11,7 +11,7 @@ from mini_infer.cache.turbo_kernel import (
     fused_materialize_packed_kv,
     supports_fused_kernel,
 )
-from mini_infer.device import is_cuda_device
+from mini_infer.device import is_cuda_device, is_tpu_device
 from mini_infer.exceptions import OutOfMemoryError
 
 
@@ -70,8 +70,47 @@ class StaticStep:
     # The attention parameters the FlashInfer backend planned with, recorded on
     # the first eager run of the step and reused to plan before each replay.
     plan_params: tuple[Any, ...] | None = None
+    # Per-(window, kv_heads, head_dim) attention parameters for hybrid/heterogeneous models.
+    plan_params_by_window: dict[Any, tuple[Any, ...]] = dataclasses.field(default_factory=dict)
     # A CUDA event after the last copy out of `staging`; None on other devices.
     copy_done: Any = None
+    # Optional TPU Pallas static-step views inside `flat` and `staging`
+    # (allocated only when `max_pages > 0`). Packing them at the tail of `flat`
+    # keeps `max_pages == 0` (CUDA) unchanged while letting TPU move all step
+    # metadata in one host-to-device copy.
+    max_pages: int = 0
+    block_tables: torch.Tensor | None = None
+    seq_lens: torch.Tensor | None = None
+    position_ids: torch.Tensor | None = None
+    host_block_tables: torch.Tensor | None = None
+    host_seq_lens: torch.Tensor | None = None
+    host_position_ids: torch.Tensor | None = None
+    # Host staging ring for non-blocking TPU H2D transfers so pipelined steps
+    # never overwrite a host staging buffer while DMA is still reading it.
+    staging_ring: tuple[torch.Tensor, ...] = ()
+    staging_idx: int = 0
+
+    def rotate_staging(self) -> None:
+        """Switch `staging` and its host views to the next ring buffer on TPU."""
+        if len(self.staging_ring) <= 1:
+            return
+        self.staging_idx = (self.staging_idx + 1) % len(self.staging_ring)
+        buf = self.staging_ring[self.staging_idx]
+        qo_end = 2 * self.rows + self.slots + 1
+        indptr_end = qo_end + self.slots + 1
+        indices_end = indptr_end + self.capacity
+        last_page_end = indices_end + self.slots
+        self.staging = buf
+        self.host_qo_indptr = buf[2 * self.rows : qo_end]
+        self.host_indptr = buf[qo_end:indptr_end]
+        self.host_last_page_len = buf[indices_end:last_page_end]
+        if self.max_pages > 0:
+            bt_end = last_page_end + self.slots * self.max_pages
+            sl_end = bt_end + self.slots
+            pos_end = sl_end + self.rows
+            self.host_block_tables = buf[last_page_end:bt_end].view(self.slots, self.max_pages)
+            self.host_seq_lens = buf[bt_end:sl_end]
+            self.host_position_ids = buf[sl_end:pos_end].view(1, self.rows)
 
     @property
     def padded(self) -> bool:
@@ -86,14 +125,22 @@ class StaticStep:
         scratch_block: int,
         num_blocks: int,
         device: torch.device,
+        *,
+        max_pages: int = 0,
     ) -> "StaticStep":
         if not 0 < slots <= rows:
             raise ValueError(f"a step needs 0 < slots <= rows, got {slots} slots and {rows} rows")
+        if max_pages < 0:
+            raise ValueError(f"max_pages must be non-negative, got {max_pages}")
         capacity = num_blocks + slots + rows
         qo_end = 2 * rows + slots + 1
         indptr_end = qo_end + slots + 1
         indices_end = indptr_end + capacity
-        length = indices_end + slots
+        last_page_end = indices_end + slots
+        bt_end = last_page_end + slots * max_pages
+        sl_end = bt_end + slots
+        pos_end = sl_end + rows
+        length = pos_end if max_pages > 0 else last_page_end
         on_cuda = is_cuda_device(device)
         flat = torch.zeros(length, dtype=torch.int32, device=device)
         staging = torch.zeros(length, dtype=torch.int32, pin_memory=on_cuda)
@@ -101,6 +148,26 @@ class StaticStep:
         cu_seqlens_q = [*range(slots), rows]
         flat[2 * rows : qo_end] = torch.tensor(cu_seqlens_q, dtype=torch.int32)
         staging[2 * rows : qo_end] = torch.tensor(cu_seqlens_q, dtype=torch.int32)
+
+        block_tables: torch.Tensor | None = None
+        seq_lens: torch.Tensor | None = None
+        position_ids: torch.Tensor | None = None
+        host_block_tables: torch.Tensor | None = None
+        host_seq_lens: torch.Tensor | None = None
+        host_position_ids: torch.Tensor | None = None
+        staging_ring: tuple[torch.Tensor, ...] = ()
+        if max_pages > 0:
+            host_block_tables = staging[last_page_end:bt_end].view(slots, max_pages)
+            host_seq_lens = staging[bt_end:sl_end]
+            host_position_ids = staging[sl_end:pos_end].view(1, rows)
+            host_block_tables.fill_(scratch_block)
+            host_seq_lens.fill_(1)
+            flat.copy_(staging, non_blocking=on_cuda)
+            block_tables = flat[last_page_end:bt_end].view(slots, max_pages)
+            seq_lens = flat[bt_end:sl_end]
+            position_ids = flat[sl_end:pos_end].view(1, rows)
+            staging_ring = (staging, staging.clone(), staging.clone(), staging.clone())
+
         return cls(
             rows=rows,
             slots=slots,
@@ -113,11 +180,19 @@ class StaticStep:
             qo_indptr=flat[2 * rows : qo_end],
             indptr=flat[qo_end:indptr_end],
             indices=flat[indptr_end:indices_end],
-            last_page_len=flat[indices_end:],
+            last_page_len=flat[indices_end:last_page_end],
             host_qo_indptr=staging[2 * rows : qo_end],
             host_indptr=staging[qo_end:indptr_end],
-            host_last_page_len=staging[indices_end:],
+            host_last_page_len=staging[indices_end:last_page_end],
             cu_seqlens_q=cu_seqlens_q,
+            max_pages=max_pages,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            position_ids=position_ids,
+            host_block_tables=host_block_tables,
+            host_seq_lens=host_seq_lens,
+            host_position_ids=host_position_ids,
+            staging_ring=staging_ring,
         )
 
 
@@ -183,6 +258,10 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         self._page_index: tuple[torch.device, torch.Tensor, torch.Tensor, torch.Tensor] | None = (
             None
         )
+        # (device, block_ids, offsets, valid, cu_seqlens_k) cached across layers for turbo3 reads.
+        self._turbo3_task_index: (
+            tuple[torch.device, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
         # The captured step in progress, if any (see `begin_static_step`), and a
         # count of layout changes that a kernel plan can key on.
         self._static_step: StaticStep | None = None
@@ -557,14 +636,37 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
             # index that every layer of the step shares.
             k_pool, v_pool = self._pool.storage_for_layer(layer_idx)
             block_ids, slots, cu_seqlens_k = self._step_gather_index(device)
+            if self._pool.kv_layout == "heads_first":
+                k_out = k_pool[:, block_ids, slots].transpose(0, 1)
+                v_out = v_pool[:, block_ids, slots].transpose(0, 1)
+                return k_out, v_out, cu_seqlens_k, max(seq_lens)
             return k_pool[block_ids, slots], v_pool[block_ids, slots], cu_seqlens_k, max(seq_lens)
 
         cu_seqlens_k_list = self.cu_seqlens_k_list()
-        cu_seqlens_k = torch.tensor(cu_seqlens_k_list, dtype=torch.int32, device=device)
         total_k = cu_seqlens_k_list[-1]
 
         key_packed = torch.empty((total_k, num_kv_heads, head_dim), dtype=dtype, device=device)
         value_packed = torch.empty_like(key_packed)
+
+        if self._pool.kv_quant == "turbo3" and supports_fused_kernel(device):
+            # Fused fast path: a single Triton kernel per K/V replaces the
+            # per-block Python loop below. Cache task tensors once per step
+            # so every layer reuses them without per-layer H2D copies.
+            task_block_ids_t, task_offsets_t, task_valid_t, cu_seqlens_k = self._step_turbo3_tasks(
+                device
+            )
+            fused_materialize_packed_kv(
+                self._pool,
+                layer_idx,
+                task_block_ids=task_block_ids_t,
+                task_offsets=task_offsets_t,
+                task_valid=task_valid_t,
+                key_out=key_packed,
+                value_out=value_packed,
+            )
+            return key_packed, value_packed, cu_seqlens_k, max(seq_lens)
+
+        cu_seqlens_k = torch.tensor(cu_seqlens_k_list, dtype=torch.int32, device=device)
 
         if self._pool.kv_quant == "fp8":
             # FP8 path used by the CPU/MPS reference fallback (the CUDA
@@ -603,41 +705,6 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
                 "FlashInfer reads paged FP4 storage directly via the attention "
                 "kernel, and FlashInfer does not currently expose a working "
                 "paged-FP4 dequant helper for the bf16 fallback path."
-            )
-        elif self._pool.kv_quant == "turbo3" and supports_fused_kernel(device):
-            # Fused fast path: a single Triton kernel per K/V replaces the
-            # per-block Python loop below. Same numerical contract within
-            # bf16 round-trip noise; falls through to the Python loop on
-            # non-CUDA or with `_FUSED_DISABLED_FOR_BENCH`.
-            task_block_ids: list[int] = []
-            task_offsets: list[int] = []
-            task_valid: list[int] = []
-            for batch_idx in range(self.batch_size):
-                seq_len = seq_lens[batch_idx]
-                if seq_len == 0:
-                    continue
-                offset = cu_seqlens_k_list[batch_idx]
-                pos_in_packed = 0
-                num_blocks_used = (seq_len + block_size - 1) // block_size
-                for block_idx_in_slot in range(num_blocks_used):
-                    valid_in_block = min(block_size, seq_len - block_idx_in_slot * block_size)
-                    task_block_ids.append(self._block_ids[batch_idx][block_idx_in_slot])
-                    task_offsets.append(offset + pos_in_packed)
-                    task_valid.append(valid_in_block)
-                    pos_in_packed += valid_in_block
-
-            task_block_ids_t = torch.tensor(task_block_ids, dtype=torch.int32, device=device)
-            task_offsets_t = torch.tensor(task_offsets, dtype=torch.int32, device=device)
-            task_valid_t = torch.tensor(task_valid, dtype=torch.int32, device=device)
-
-            fused_materialize_packed_kv(
-                self._pool,
-                layer_idx,
-                task_block_ids=task_block_ids_t,
-                task_offsets=task_offsets_t,
-                task_valid=task_valid_t,
-                key_out=key_packed,
-                value_out=value_packed,
             )
         else:
             # Compressed slow path: read each block (dequant + inverse-rotate),
@@ -839,50 +906,49 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         shape (`compressed_kv` 1xkv_lora_rank, `k_rope` 1xqk_rope_head_dim)
         rather than the standard K/V pair.
         """
-        if cu_seqlens_q_new.shape[0] != self.batch_size + 1:
-            raise ValueError(
-                f"cu_seqlens_q_new has {cu_seqlens_q_new.shape[0]} entries; "
-                f"expected batch_size+1 = {self.batch_size + 1}"
-            )
         if self._pool.kv_quant is not None:
             raise RuntimeError(
                 f"`append_stream_packed` is uncompressed-only; got "
                 f"kv_quant={self._pool.kv_quant!r}."
             )
-        # Advance counters + allocate blocks once per step. Callers append
-        # streams in the order returned by `pool.stream_names(0)`; the
-        # first stream of layer 0 is the trigger.
+        step = self._static_step
+        if step is not None:
+            stream_pool = self._pool.storage_for_stream(layer_idx, stream_name)
+            vals = stream_packed.to(stream_pool.dtype)
+            if self._pool.kv_layout == "heads_first":
+                num_kv_heads = stream_pool.shape[0]
+                if num_kv_heads == 1:
+                    stream_pool[0, step.write_block_ids, step.write_slots] = vals[:, 0]
+                else:
+                    head_ids = torch.arange(
+                        num_kv_heads,
+                        device=stream_pool.device,
+                        dtype=step.write_block_ids.dtype,
+                    )[:, None]
+                    stream_pool[
+                        head_ids, step.write_block_ids[None, :], step.write_slots[None, :]
+                    ] = vals.transpose(0, 1)
+            else:
+                stream_pool[step.write_block_ids, step.write_slots] = vals
+            return
+        # Advance counters and allocate blocks once per step. Callers append
+        # streams in the order returned by `pool.stream_names(0)`. The first
+        # stream of layer 0 triggers the single host read of `cu_seqlens_q_new`.
         first_stream_of_layer_0 = self._pool.stream_names(0)[0]
         if layer_idx == 0 and stream_name == first_stream_of_layer_0:
-            self._layout_changed()
-            block_size = self._pool.block_size
-            for batch_idx in range(self.batch_size):
-                new_tokens = int(cu_seqlens_q_new[batch_idx + 1] - cu_seqlens_q_new[batch_idx])
-                if new_tokens == 0:
-                    continue
-                new_total = self._num_tokens[batch_idx] + new_tokens
-                required_blocks = (new_total + block_size - 1) // block_size
-                while len(self._block_ids[batch_idx]) < required_blocks:
-                    self._block_ids[batch_idx].append(self._pool.allocate())
-                self._num_tokens[batch_idx] = new_total
-        # Write data into per-stream storage. For legacy K/V layers this
-        # aliases `_layer_storage[layer_idx][0/1]` (no extra memory).
+            self._reserve_new_tokens(cu_seqlens_q_new)
+        # Write every new token for this stream in one vectorized scatter that
+        # shares `_step_write_index` across all streams and layers of the step.
         stream_pool = self._pool.storage_for_stream(layer_idx, stream_name)
-        block_size = self._pool.block_size
-        for batch_idx in range(self.batch_size):
-            packed_start = int(cu_seqlens_q_new[batch_idx])
-            packed_end = int(cu_seqlens_q_new[batch_idx + 1])
-            new_tokens = packed_end - packed_start
-            if new_tokens == 0:
-                continue
-            seq_len_after = self._num_tokens[batch_idx]
-            seq_len_before = seq_len_after - new_tokens
-            packed_slice = stream_packed[packed_start:packed_end]
-            for tok_idx in range(new_tokens):
-                abs_pos = seq_len_before + tok_idx
-                block_id = self._block_ids[batch_idx][abs_pos // block_size]
-                slot = abs_pos % block_size
-                stream_pool[block_id, slot] = packed_slice[tok_idx]
+        cu_seqlens = self.cu_seqlens_q_list(cu_seqlens_q_new)
+        block_ids, slots = self._step_write_index(cu_seqlens, stream_pool.device)
+        if block_ids.numel() > 0:
+            rows = slice(cu_seqlens[0], cu_seqlens[-1])
+            vals = stream_packed[rows].to(stream_pool.dtype)
+            if self._pool.kv_layout == "heads_first":
+                stream_pool[:, block_ids, slots] = vals.transpose(0, 1)
+            else:
+                stream_pool[block_ids, slots] = vals
         # Publish prompt blocks once the LAST stream of the LAST layer
         # has been written this step (mirrors legacy `append_kv_packed`'s
         # publish logic).
@@ -916,7 +982,6 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
                 f"kv_quant={self._pool.kv_quant!r}."
             )
         spec = self._pool.stream_spec(layer_idx, stream_name)
-        block_size = self._pool.block_size
         dtype = self._pool.dtype
         stream_pool = self._pool.storage_for_stream(layer_idx, stream_name)
         device = stream_pool.device
@@ -927,29 +992,13 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
             cu_seqlens_k = torch.zeros(len(seq_lens) + 1, dtype=torch.int32, device=device)
             return empty, cu_seqlens_k, 0
 
-        cu_seqlens_k_list = [0]
-        running = 0
-        for seq_len in seq_lens:
-            running += seq_len
-            cu_seqlens_k_list.append(running)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k_list, dtype=torch.int32, device=device)
-        total_k = cu_seqlens_k_list[-1]
-        max_seqlen_k = max(seq_lens) if seq_lens else 0
-
-        stream_packed = torch.empty(
-            (total_k, spec.num_kv_heads, spec.head_dim), dtype=dtype, device=device
-        )
-        for batch_idx in range(self.batch_size):
-            seq_len = seq_lens[batch_idx]
-            if seq_len == 0:
-                continue
-            offset = cu_seqlens_k_list[batch_idx]
-            positions = torch.arange(seq_len, device=device)
-            block_ids_lookup = torch.tensor(self._block_ids[batch_idx], device=device)
-            block_ids_per_pos = block_ids_lookup[positions // block_size]
-            slots_per_pos = positions % block_size
-            stream_packed[offset : offset + seq_len] = stream_pool[block_ids_per_pos, slots_per_pos]
-        return stream_packed, cu_seqlens_k, max_seqlen_k
+        # Share one cached gather index across all streams and layers of the step.
+        block_ids, slots, cu_seqlens_k = self._step_gather_index(device)
+        if self._pool.kv_layout == "heads_first":
+            gathered = stream_pool[:, block_ids, slots].transpose(0, 1).contiguous()
+        else:
+            gathered = stream_pool[block_ids, slots]
+        return gathered, cu_seqlens_k, max(seq_lens)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         """Returns max seq_len across the batch (HF assumes a single value).
@@ -1023,7 +1072,9 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
             tokens = tuple(prompt[token_start:token_end])
             block_hash = PrefixCache.hash_block(parent_hash, tokens)
             block_id = self._block_ids[batch_idx][block_idx_in_slot]
-            canonical_id, was_dup = self._prefix_cache.publish(block_hash, tokens, block_id)
+            canonical_id, was_dup = self._prefix_cache.publish(
+                block_hash, tokens, block_id, parent_hash=parent_hash
+            )
             if was_dup:
                 self._layout_changed()
                 self._pool.free(block_id)
@@ -1061,8 +1112,27 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         # Packed rows [cu[0], cu[-1]) hold every slot's new tokens in slot order,
         # which is the row order of the index.
         rows = slice(cu_seqlens[0], cu_seqlens[-1])
-        k_pool[block_ids, slots] = packed_k[rows].to(k_pool.dtype)
-        v_pool[block_ids, slots] = packed_v[rows].to(v_pool.dtype)
+        if self._pool.kv_layout == "heads_first":
+            # Index every leading axis (head, block, slot) so XLA scatter
+            # keeps `head_dim` as the sole update window dim and preserves the
+            # `{3,2,1,0}` layout Pallas expects without a full-pool transpose.
+            k_vals = packed_k[rows].to(k_pool.dtype)
+            v_vals = packed_v[rows].to(v_pool.dtype)
+            num_kv_heads = k_pool.shape[0]
+            if num_kv_heads == 1:
+                k_pool[0, block_ids, slots] = k_vals[:, 0]
+                v_pool[0, block_ids, slots] = v_vals[:, 0]
+            else:
+                head_ids = torch.arange(num_kv_heads, device=k_pool.device, dtype=block_ids.dtype)[
+                    :, None
+                ]
+                b_ids = block_ids[None, :]
+                s_ids = slots[None, :]
+                k_pool[head_ids, b_ids, s_ids] = k_vals.transpose(0, 1)
+                v_pool[head_ids, b_ids, s_ids] = v_vals.transpose(0, 1)
+        else:
+            k_pool[block_ids, slots] = packed_k[rows].to(k_pool.dtype)
+            v_pool[block_ids, slots] = packed_v[rows].to(v_pool.dtype)
 
     def _read_cu_seqlens_q(self, cu_seqlens_q: torch.Tensor) -> list[int]:
         """Read `cu_seqlens_q` from the device and keep it for the rest of the step."""
@@ -1075,7 +1145,45 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         self._write_index = None
         self._gather_index = None
         self._page_index = None
+        self._turbo3_task_index = None
         self._layout_serial += 1
+
+    def _step_turbo3_tasks(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build and cache per-block turbo3 dequant tasks on `device` once per step."""
+        cached = self._turbo3_task_index
+        if cached is not None and cached[0] == device:
+            return cached[1], cached[2], cached[3], cached[4]
+        cu_seqlens_k_list = self.cu_seqlens_k_list()
+        block_size = self._pool.block_size
+        task_block_ids: list[int] = []
+        task_offsets: list[int] = []
+        task_valid: list[int] = []
+        for batch_idx, seq_len in enumerate(self._num_tokens):
+            if seq_len == 0:
+                continue
+            offset = cu_seqlens_k_list[batch_idx]
+            pos_in_packed = 0
+            num_blocks_used = (seq_len + block_size - 1) // block_size
+            for block_idx_in_slot in range(num_blocks_used):
+                valid_in_block = min(block_size, seq_len - block_idx_in_slot * block_size)
+                task_block_ids.append(self._block_ids[batch_idx][block_idx_in_slot])
+                task_offsets.append(offset + pos_in_packed)
+                task_valid.append(valid_in_block)
+                pos_in_packed += valid_in_block
+        task_block_ids_t = torch.tensor(task_block_ids, dtype=torch.int32, device=device)
+        task_offsets_t = torch.tensor(task_offsets, dtype=torch.int32, device=device)
+        task_valid_t = torch.tensor(task_valid, dtype=torch.int32, device=device)
+        cu_seqlens_k = torch.tensor(cu_seqlens_k_list, dtype=torch.int32, device=device)
+        self._turbo3_task_index = (
+            device,
+            task_block_ids_t,
+            task_offsets_t,
+            task_valid_t,
+            cu_seqlens_k,
+        )
+        return task_block_ids_t, task_offsets_t, task_valid_t, cu_seqlens_k
 
     def _block_slot_index(
         self, ranges: list[tuple[int, int]], device: torch.device
@@ -1216,8 +1324,8 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         padding_rows = step.rows - total
         if padding_rows and not padding_slots:
             raise ValueError(f"{padding_rows} padding rows but no padding slot to hold them")
-        if self._pool.kv_quant is not None:
-            raise RuntimeError("the static step writes the uncompressed KV pool only")
+        if self._pool.kv_quant not in (None, "fp8"):
+            raise RuntimeError("the static step writes uncompressed or fp8 KV pools only")
         if self._static_step is not None:
             raise RuntimeError("a static step is already in progress")
         if step.copy_done is not None:
@@ -1266,8 +1374,33 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         start = len(head)
         staging[start : start + len(indices)] = torch.tensor(indices, dtype=torch.int32)
         start += step.capacity
-        staging[start:] = torch.tensor(last_page_lens, dtype=torch.int32)
-        step.flat.copy_(staging, non_blocking=True)
+        last_page_end = start + step.slots
+        staging[start:last_page_end] = torch.tensor(last_page_lens, dtype=torch.int32)
+        non_blocking = is_cuda_device(step.flat.device) or is_tpu_device(step.flat.device)
+        if step.max_pages > 0:
+            max_pages = step.max_pages
+            scratch = step.scratch_block
+            bt_flat: list[int] = []
+            sl_flat: list[int] = []
+            for batch_idx in range(active):
+                blocks = self._block_ids[batch_idx]
+                seq_len = self._num_tokens[batch_idx]
+                n_pages = (seq_len + block_size - 1) // block_size
+                if n_pages > max_pages:
+                    raise RuntimeError(
+                        f"slot {batch_idx} needs {n_pages} pages, exceeding static step "
+                        f"max_pages={max_pages}"
+                    )
+                bt_flat.extend(blocks[:n_pages])
+                if n_pages < max_pages:
+                    bt_flat.extend([scratch] * (max_pages - n_pages))
+                sl_flat.append(seq_len)
+            if padding_slots:
+                bt_flat.extend([scratch] * (padding_slots * max_pages))
+                sl_flat.extend([1] * padding_slots)
+            bt_sl_end = last_page_end + step.slots * max_pages + step.slots
+            staging[last_page_end:bt_sl_end] = torch.tensor(bt_flat + sl_flat, dtype=torch.int32)
+        step.flat.copy_(staging, non_blocking=non_blocking)
         if is_cuda_device(step.flat.device):
             step.copy_done = torch.cuda.Event()  # type: ignore[no-untyped-call]
             step.copy_done.record()
@@ -1297,9 +1430,62 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         """Write one layer's new K/V of a static step through its fixed index."""
         step = self._static_step
         assert step is not None
+        if self._pool.kv_quant == "fp8":
+            self._write_fp8_rows(
+                layer_idx, packed_k, packed_v, step.write_block_ids, step.write_slots
+            )
+            return
         k_pool, v_pool = self._pool.storage_for_layer(layer_idx)
-        k_pool[step.write_block_ids, step.write_slots] = packed_k.to(k_pool.dtype)
-        v_pool[step.write_block_ids, step.write_slots] = packed_v.to(v_pool.dtype)
+        if self._pool.kv_layout == "heads_first":
+            # Index all three leading axes so XLA scatter avoids relayouting the
+            # entire KV pool between `{3,0,2,1}` and Pallas's `{3,2,1,0}` layout.
+            k_vals = packed_k.to(k_pool.dtype)
+            v_vals = packed_v.to(v_pool.dtype)
+            num_kv_heads = k_pool.shape[0]
+            if num_kv_heads == 1:
+                k_pool[0, step.write_block_ids, step.write_slots] = k_vals[:, 0]
+                v_pool[0, step.write_block_ids, step.write_slots] = v_vals[:, 0]
+            else:
+                head_ids = torch.arange(
+                    num_kv_heads, device=k_pool.device, dtype=step.write_block_ids.dtype
+                )[:, None]
+                b_ids = step.write_block_ids[None, :]
+                s_ids = step.write_slots[None, :]
+                k_pool[head_ids, b_ids, s_ids] = k_vals.transpose(0, 1)
+                v_pool[head_ids, b_ids, s_ids] = v_vals.transpose(0, 1)
+        else:
+            k_pool[step.write_block_ids, step.write_slots] = packed_k.to(k_pool.dtype)
+            v_pool[step.write_block_ids, step.write_slots] = packed_v.to(v_pool.dtype)
+
+    def _write_fp8_rows(
+        self,
+        layer_idx: int,
+        packed_k: torch.Tensor,
+        packed_v: torch.Tensor,
+        block_ids: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> None:
+        """Quantize packed K/V to e4m3 and scatter into `_fp8_storage` with cached host scales."""
+        pool = self._pool
+        assert pool._fp8_storage is not None
+        assert pool._fp8_scales is not None
+        assert pool._fp8_scales_initialized is not None
+
+        fp8_max = 448.0  # max representable value for float8_e4m3fn
+        layer_scales = pool._fp8_scales_host[layer_idx]
+        for kv_idx, packed in ((0, packed_k), (1, packed_v)):
+            scale = layer_scales[kv_idx]
+            if scale is None:
+                abs_max = float(packed.abs().max().to(torch.float32).item())
+                scale = max(abs_max, 1e-6) / fp8_max
+                pool._fp8_scales[layer_idx, kv_idx].fill_(scale)
+                pool._fp8_scales_initialized[layer_idx, kv_idx] = True
+                layer_scales[kv_idx] = scale
+
+            quantized = (
+                (packed.to(torch.float32) / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+            )
+            pool._fp8_storage[layer_idx, kv_idx, block_ids, slots] = quantized
 
     def _write_packed_kv_fp8(
         self,
@@ -1308,55 +1494,12 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         packed_v: torch.Tensor,
         cu_seqlens_q_new: torch.Tensor,
     ) -> None:
-        """FP8 e4m3fn write path: per-tensor scale set on first append,
-        then used to quantize new K/V tokens before storing in the paged
-        cache.
-
-        FlashInfer's `run()` takes `k_scale` / `v_scale` as Python
-        floats (per-tensor), not per-head tensors, so the quant side
-        also has to use a single scalar per layer per side — otherwise
-        the dequant during attention won't round-trip. We compute the
-        scalar from the abs-max of the first batch's K (or V) and fill
-        every head slot with it (the per-head storage layout is kept
-        for forward compatibility with a future per-head FlashInfer
-        path).
-        """
-        pool = self._pool
-        assert pool._fp8_storage is not None
-        assert pool._fp8_scales is not None
-        assert pool._fp8_scales_initialized is not None
-
-        block_size = pool.block_size
-        fp8_max = 448.0  # max representable value for float8_e4m3fn
-
-        for kv_idx, packed in ((0, packed_k), (1, packed_v)):
-            if not bool(pool._fp8_scales_initialized[layer_idx, kv_idx]):
-                abs_max = float(packed.abs().max().to(torch.float32).item())
-                scalar = max(abs_max, 1e-6) / fp8_max
-                pool._fp8_scales[layer_idx, kv_idx].fill_(scalar)
-                pool._fp8_scales_initialized[layer_idx, kv_idx] = True
-
-            scale = float(pool._fp8_scales[layer_idx, kv_idx, 0].item())
-            quantized = (
-                (packed.to(torch.float32) / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
-            )
-
-            # Same per-token write as the uncompressed path; the only
-            # difference is the dtype of the storage tensor.
-            for batch_idx in range(self.batch_size):
-                packed_start = int(cu_seqlens_q_new[batch_idx])
-                packed_end = int(cu_seqlens_q_new[batch_idx + 1])
-                new_tokens = packed_end - packed_start
-                if new_tokens == 0:
-                    continue
-                start_token = self._num_tokens[batch_idx] - new_tokens
-                for token_offset in range(new_tokens):
-                    position = start_token + token_offset
-                    block_id = self._block_ids[batch_idx][position // block_size]
-                    slot_in_block = position % block_size
-                    pool._fp8_storage[layer_idx, kv_idx, block_id, slot_in_block] = quantized[
-                        packed_start + token_offset
-                    ]
+        """Vectorized FP8 e4m3fn write path with cached host scales and step write indices."""
+        if packed_k.shape[0] == 0:
+            return
+        cu_seqlens = self.cu_seqlens_q_list(cu_seqlens_q_new)
+        block_ids, slots = self._step_write_index(cu_seqlens, packed_k.device)
+        self._write_fp8_rows(layer_idx, packed_k, packed_v, block_ids, slots)
 
     def _write_packed_kv_nvfp4(
         self,
@@ -1401,10 +1544,11 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
 
         # Group writes by (batch_idx, block_id) so each affected page
         # is touched exactly once.
+        cu_q = self.cu_seqlens_q_list(cu_seqlens_q_new)
         writes: dict[tuple[int, int], list[tuple[int, int]]] = {}
         for batch_idx in range(self.batch_size):
-            packed_start = int(cu_seqlens_q_new[batch_idx])
-            packed_end = int(cu_seqlens_q_new[batch_idx + 1])
+            packed_start = cu_q[batch_idx]
+            packed_end = cu_q[batch_idx + 1]
             new_tokens = packed_end - packed_start
             if new_tokens == 0:
                 continue
@@ -1458,14 +1602,19 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         # the same value on subsequent calls keeps decode-step
         # quantization consistent with the prefill.
         fp8_max_x_fp4_max = 448.0 * 6.0
-        if not bool(pool._nvfp4_initialized[layer_idx, 0]):
+        layer_sf = pool._nvfp4_global_sf_host[layer_idx]
+        if layer_sf[0] is None:
             amax_k = max(float(k_pages.float().abs().max().item()), 1e-6)
-            pool._nvfp4_global_sf[layer_idx, 0] = fp8_max_x_fp4_max / amax_k
+            sf_k = fp8_max_x_fp4_max / amax_k
+            pool._nvfp4_global_sf[layer_idx, 0] = sf_k
             pool._nvfp4_initialized[layer_idx, 0] = True
-        if not bool(pool._nvfp4_initialized[layer_idx, 1]):
+            layer_sf[0] = sf_k
+        if layer_sf[1] is None:
             amax_v = max(float(v_pages.float().abs().max().item()), 1e-6)
-            pool._nvfp4_global_sf[layer_idx, 1] = fp8_max_x_fp4_max / amax_v
+            sf_v = fp8_max_x_fp4_max / amax_v
+            pool._nvfp4_global_sf[layer_idx, 1] = sf_v
             pool._nvfp4_initialized[layer_idx, 1] = True
+            layer_sf[1] = sf_v
 
         k_global_sf_arg = pool._nvfp4_global_sf[layer_idx, 0:1]
         v_global_sf_arg = pool._nvfp4_global_sf[layer_idx, 1:2]
@@ -1506,6 +1655,79 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
                     shadow[layer_idx, 0, slot_in_block] = packed_k[packed_idx]
                     shadow[layer_idx, 1, slot_in_block] = packed_v[packed_idx]
 
+    def _write_packed_kv_turbo3(
+        self,
+        layer_idx: int,
+        packed_k: torch.Tensor,
+        packed_v: torch.Tensor,
+        cu_seqlens_q_new: torch.Tensor,
+    ) -> None:
+        """Quantize and scatter only the new tokens directly into turbo3 storage.
+
+        Turbo3 stores an independent radius and nibble slice per `(token, head)`.
+        Writing only new tokens avoids full-block dequantization, avoids repeated
+        quantization error on prior tokens, and runs with zero host syncs.
+        """
+        cu_seqlens = self.cu_seqlens_q_list(cu_seqlens_q_new)
+        total = cu_seqlens[-1]
+        if total == 0:
+            return
+        pool = self._pool
+        assert pool._compressed_storage is not None
+        assert pool._radii_storage is not None
+        assert pool._rotation is not None
+        assert pool._k_codebook is not None
+        assert pool._k_midpoints is not None
+        assert pool._v_midpoints is not None
+
+        device = packed_k.device
+        block_ids, slots = self._step_write_index(cu_seqlens, device)
+        rot = pool._rotation[layer_idx]
+        num_kv_heads = pool.num_kv_heads
+        head_dim = pool.head_dim
+        sqrt_hd = head_dim**0.5
+        tiny = torch.finfo(torch.float32).tiny
+        row_bytes = num_kv_heads * (head_dim // 2)
+
+        def _quantize_rows(
+            rows: torch.Tensor,
+            midpoints: torch.Tensor,
+            codebook: torch.Tensor | None,
+            *,
+            use_qjl: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            rotated = torch.matmul(rows.to(rot.dtype), rot)
+            rows_f32 = rotated.float()
+            radii = rows_f32.norm(dim=-1).clamp_min(tiny)
+            scaled = (rows_f32 / radii.unsqueeze(-1)) * sqrt_hd
+            idx = torch.searchsorted(midpoints, scaled.contiguous())
+            if use_qjl:
+                assert codebook is not None
+                centers = codebook[idx]
+                sign = (scaled >= centers).to(torch.uint8)
+                nibbles = idx.to(torch.uint8) | (sign << 3)
+            else:
+                nibbles = idx.to(torch.uint8)
+            pairs = nibbles.view(total, row_bytes, 2)
+            packed = (pairs[..., 0] | (pairs[..., 1] << 4)).to(torch.int8)
+            return packed, radii.to(pool.dtype)
+
+        packed_k_bytes, radii_k = _quantize_rows(
+            packed_k, pool._k_midpoints, pool._k_codebook, use_qjl=True
+        )
+        packed_v_bytes, radii_v = _quantize_rows(packed_v, pool._v_midpoints, None, use_qjl=False)
+
+        num_blocks = pool.num_blocks
+        block_size = pool.block_size
+        pool._compressed_storage[layer_idx, 0].view(num_blocks, block_size, row_bytes)[
+            block_ids, slots
+        ] = packed_k_bytes
+        pool._compressed_storage[layer_idx, 1].view(num_blocks, block_size, row_bytes)[
+            block_ids, slots
+        ] = packed_v_bytes
+        pool._radii_storage[layer_idx, 0][block_ids, slots] = radii_k
+        pool._radii_storage[layer_idx, 1][block_ids, slots] = radii_v
+
     def _write_packed_kv_compressed(
         self,
         layer_idx: int,
@@ -1513,24 +1735,15 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         packed_v: torch.Tensor,
         cu_seqlens_q_new: torch.Tensor,
     ) -> None:
-        """Compressed-mode write: per-block dequant -> patch new tokens -> requantize.
-
-        Quantization is per-block (block_size tokens share scales), so we
-        can't write a single token without re-quantizing the affected
-        block. V1 ships this slow-but-correct path; a Triton kernel that
-        fuses partial-block updates is a follow-up.
-
-        For each affected block we:
-          1. Dequantize + inverse-rotate the existing block to bf16. Slots
-             past the slot's seq_len are zeros (block was zero-initialized
-             at allocation), which keeps the per-channel range tight.
-          2. Patch in the new K/V tokens at their slot positions.
-          3. Re-rotate + re-quantize + write back.
-        """
+        """Write packed K/V into a compressed (`turbo3` or `turbo4`) pool."""
+        if self._pool.kv_quant == "turbo3":
+            self._write_packed_kv_turbo3(layer_idx, packed_k, packed_v, cu_seqlens_q_new)
+            return
+        cu_seqlens = self.cu_seqlens_q_list(cu_seqlens_q_new)
         block_size = self._pool.block_size
         for batch_idx in range(self.batch_size):
-            packed_start = int(cu_seqlens_q_new[batch_idx])
-            packed_end = int(cu_seqlens_q_new[batch_idx + 1])
+            packed_start = cu_seqlens[batch_idx]
+            packed_end = cu_seqlens[batch_idx + 1]
             new_tokens = packed_end - packed_start
             if new_tokens == 0:
                 continue
@@ -1550,11 +1763,12 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
 
                 write_token_start = max(start_token, block_token_start)
                 write_token_end = min(end_token, block_token_end)
-                for pos in range(write_token_start, write_token_end):
-                    slot = pos - block_token_start
-                    packed_idx = packed_start + (pos - start_token)
-                    full_block_k[slot] = packed_k[packed_idx]
-                    full_block_v[slot] = packed_v[packed_idx]
+                slot_start = write_token_start - block_token_start
+                slot_end = write_token_end - block_token_start
+                p_start = packed_start + (write_token_start - start_token)
+                p_end = packed_start + (write_token_end - start_token)
+                full_block_k[slot_start:slot_end] = packed_k[p_start:p_end]
+                full_block_v[slot_start:slot_end] = packed_v[p_start:p_end]
 
                 self._pool.write_compressed_block(layer_idx, 0, block_id, full_block_k)
                 self._pool.write_compressed_block(layer_idx, 1, block_id, full_block_v)
@@ -1607,12 +1821,16 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
             block_ids_lookup = torch.tensor(self._block_ids[batch_idx], device=device)
             block_ids_per_pos = block_ids_lookup[positions // block_size]
             slots_per_pos = positions % block_size
-            keys_gathered = k_pool[block_ids_per_pos, slots_per_pos]
-            values_gathered = v_pool[block_ids_per_pos, slots_per_pos]
-            # Reorder to HF's (num_kv_heads, seq_len, head_dim) and copy into the
-            # padded (num_kv_heads, max_seq, head_dim) slot for this request.
-            keys_in_hf_layout = keys_gathered.permute(1, 0, 2)
-            values_in_hf_layout = values_gathered.permute(1, 0, 2)
+            if self._pool.kv_layout == "heads_first":
+                keys_in_hf_layout = k_pool[:, block_ids_per_pos, slots_per_pos]
+                values_in_hf_layout = v_pool[:, block_ids_per_pos, slots_per_pos]
+            else:
+                keys_gathered = k_pool[block_ids_per_pos, slots_per_pos]
+                values_gathered = v_pool[block_ids_per_pos, slots_per_pos]
+                # Reorder to HF's (num_kv_heads, seq_len, head_dim) and copy into the
+                # padded (num_kv_heads, max_seq, head_dim) slot for this request.
+                keys_in_hf_layout = keys_gathered.permute(1, 0, 2)
+                values_in_hf_layout = values_gathered.permute(1, 0, 2)
             key_full[batch_idx, :, :seq_len, :] = keys_in_hf_layout
             value_full[batch_idx, :, :seq_len, :] = values_in_hf_layout
 

@@ -364,6 +364,15 @@ class RotaryEmbedding(nn.Module):
         else:
             inv_freq = rotated
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        # Lazy CUDA lookup table so decode and prefill avoid recomputing trig ops.
+        default_len = 131072 if head_dim <= 128 else 65536
+        if yarn_original_seq_len > 0:
+            yarn_len = math.ceil(yarn_original_seq_len * yarn_scaling_factor)
+            default_len = min(max(default_len, yarn_len), 262144)
+        self._cuda_cache_len = default_len
+        self._cos_cache: torch.Tensor | None = None
+        self._sin_cache: torch.Tensor | None = None
+        self._cache_key: tuple[torch.device, torch.dtype, int, int] | None = None
 
     def _apply(
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
@@ -387,24 +396,61 @@ class RotaryEmbedding(nn.Module):
             else:
                 # Copy the fp32 values from before the cast, not the rounded ones.
                 self.inv_freq = before.to(device=after.device, dtype=torch.float32)
+        self._cos_cache = None
+        self._sin_cache = None
+        self._cache_key = None
         return self
+
+    def _cache_signature(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.device, torch.dtype, int, int]:
+        inv_freq = self.inv_freq
+        return (device, dtype, id(inv_freq), inv_freq._version)
+
+    def _get_cuda_tables(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = self._cache_signature(device, dtype)
+        if self._cache_key == key and self._cos_cache is not None and self._sin_cache is not None:
+            return self._cos_cache, self._sin_cache
+        inv_freq = self.inv_freq.to(device=device)
+        positions = torch.arange(self._cuda_cache_len, device=device, dtype=torch.float32)
+        with torch.autocast(device_type=device.type, enabled=False):
+            freqs = torch.outer(positions, inv_freq.float())
+            cos_half = freqs.cos().to(dtype=dtype)
+            sin_half = freqs.sin().to(dtype=dtype)
+            cos_cache = torch.cat([cos_half, cos_half], dim=-1)
+            sin_cache = torch.cat([sin_half, sin_half], dim=-1)
+        self._cos_cache = cos_cache
+        self._sin_cache = sin_cache
+        self._cache_key = key
+        return cos_cache, sin_cache
 
     def forward(
         self, hidden_states: torch.Tensor, position_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # position_ids: (1, total_q) absolute positions.
-        # Output cos/sin: (1, total_q, head_dim) ready for apply_rotary_pos_emb.
+        # position_ids: (B, total_q) absolute positions.
+        # Output cos/sin: (B, total_q, head_dim) ready for apply_rotary_pos_emb.
         device = hidden_states.device
+        dtype = hidden_states.dtype
+        if (
+            device.type == "cuda"
+            and position_ids.dtype in (torch.int32, torch.int64)
+            and (
+                self._cache_key == self._cache_signature(device, dtype)
+                or not torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            cos_cache, sin_cache = self._get_cuda_tables(device, dtype)
+            return cos_cache[position_ids], sin_cache[position_ids]
         inv_freq = self.inv_freq.to(device=device)
-        # (1, head_dim/2, 1) @ (1, 1, total_q) -> (1, head_dim/2, total_q) -> transpose.
-        inv_freq_expanded = inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1)
-        position_ids_float = position_ids[:, None, :].to(torch.float32)
         # autocast off: rope tables must be fp32 to avoid drift on long contexts.
         with torch.autocast(device_type=device.type, enabled=False):
-            freqs = (inv_freq_expanded.float() @ position_ids_float).transpose(1, 2)
-            emb = torch.cat([freqs, freqs], dim=-1)
-            cos = emb.cos().to(dtype=hidden_states.dtype)
-            sin = emb.sin().to(dtype=hidden_states.dtype)
+            freqs = position_ids.to(torch.float32).unsqueeze(-1) * inv_freq.float()
+            cos_half = freqs.cos().to(dtype=dtype)
+            sin_half = freqs.sin().to(dtype=dtype)
+            cos = torch.cat([cos_half, cos_half], dim=-1)
+            sin = torch.cat([sin_half, sin_half], dim=-1)
         return cos, sin
 
 

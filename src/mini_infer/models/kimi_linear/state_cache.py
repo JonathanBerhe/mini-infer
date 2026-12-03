@@ -213,6 +213,23 @@ class KimiStateCache:
     def num_layers(self) -> int:
         return len(self._layers)
 
+    @property
+    def max_seq_len(self) -> int | None:
+        """Dense MLA buffer capacity, or None when the cache has no MLA layers."""
+        for spec in self.layer_specs:
+            if isinstance(spec, KimiMlaStateSpec):
+                return spec.max_seq_len
+        return None
+
+    def check_capacity(self, end_pos: int) -> None:
+        """Raise before a static decode step that would write past the MLA buffer."""
+        limit = self.max_seq_len
+        if limit is not None and end_pos > limit:
+            raise ValueError(
+                f"sequence position {end_pos} exceeds the cache's max_seq_len {limit}; "
+                "admit fewer tokens or build the cache with a larger max_seq_len"
+            )
+
     def copy_row_from(self, src_cache: KimiStateCache, *, src_row: int, dst_row: int) -> None:
         """Copy one request's full per-layer state from `src_cache[src_row]`
         into this cache's row `dst_row` (the scheduler's admit-into-slot move)."""

@@ -74,13 +74,24 @@ _SUPPORTED_KV_QUANT = (None, "turbo4", "turbo3", "fp8", "nvfp4")
 #   "flash_attn" = `flash_attn_varlen_func` (default)
 #   "flashinfer" = FlashInfer's paged-attention wrappers; valid with
 #                  `kv_quant in {None, "fp8"}`
+#   "tpu_pallas" = TorchTPU Pallas paged attention (ADR-060). Requires
+#                  `kv_quant=None` and `kv_layout="heads_first"`.
 #   "torch"      = materialize K/V from blocks then SDPA. Slow, but the
 #                  only path that handles head_dim > 256 (Gemma 4 31B
 #                  full layers, head_dim=512). vLLM's `TRITON_ATTN`
 #                  serves the same role; we don't ship a Triton kernel,
 #                  so we fall back to PyTorch SDPA on the materialized
 #                  packed buffer.
-_SUPPORTED_ATTENTION_BACKENDS = ("flash_attn", "flashinfer", "torch")
+_SUPPORTED_ATTENTION_BACKENDS = ("flash_attn", "flashinfer", "tpu_pallas", "torch")
+
+# Uncompressed KV page layouts:
+#   "nhd"         = `(num_blocks, block_size, num_kv_heads, head_dim)`. Default
+#                   for CPU, MPS, and CUDA (FlashAttention and FlashInfer).
+#   "heads_first" = `(num_kv_heads, num_blocks, block_size, head_dim)`. Every
+#                   page ends in `(block_size, head_dim)`, which satisfies the
+#                   TPU Mosaic block-shape rule (ADR-024, ADR-060) with no
+#                   per-step transpose.
+_SUPPORTED_KV_LAYOUTS = ("nhd", "heads_first")
 
 
 class BlockPool:
@@ -118,6 +129,7 @@ class BlockPool:
         prefix_cache: PrefixCache | None = None,
         kv_quant: str | None = None,
         attention_backend: str = "flash_attn",
+        kv_layout: str = "nhd",
         layer_attention: list[LayerAttentionSpec] | None = None,
         layer_kv_shape: list[tuple[int, int]] | None = None,
         layer_streams: list[list[StreamSpec]] | None = None,
@@ -160,6 +172,18 @@ class BlockPool:
             raise ValueError(
                 f"unsupported attention_backend={attention_backend!r}; "
                 f"expected one of {_SUPPORTED_ATTENTION_BACKENDS}"
+            )
+        if kv_layout not in _SUPPORTED_KV_LAYOUTS:
+            raise ValueError(
+                f"unsupported kv_layout={kv_layout!r}; expected one of {_SUPPORTED_KV_LAYOUTS}"
+            )
+        if kv_layout == "heads_first" and kv_quant is not None:
+            raise ValueError(
+                f"kv_layout='heads_first' requires kv_quant=None; got kv_quant={kv_quant!r}."
+            )
+        if attention_backend == "tpu_pallas" and kv_quant is not None:
+            raise ValueError(
+                f"attention_backend='tpu_pallas' requires kv_quant=None; got kv_quant={kv_quant!r}."
             )
         if attention_backend == "flashinfer" and kv_quant not in (None, "fp8", "nvfp4"):
             raise ValueError(
@@ -331,27 +355,43 @@ class BlockPool:
         self.dtype = dtype
         self._kv_quant = kv_quant
         self._attention_backend = attention_backend
+        self._kv_layout = kv_layout
         self._layer_attention: list[LayerAttentionSpec] = list(layer_attention)
 
         if kv_quant is None:
-            if self._is_legacy_kv_layout and not self._is_heterogeneous:
+            if self._is_legacy_kv_layout and kv_layout == "heads_first":
+                # Allocate standalone 4D leaf tensors `(kv_l, num_blocks, block_size, hd_l)`
+                # per (layer, side). Slicing into one 6D `[num_layers, 2, ...]` tensor caused
+                # XLA to relayout and copy the 24-layer buffer on every `index_put_` (4 ms/step
+                # in v6e XProf traces) and created view-mutation hazards under `torch.compile`.
+                self._layer_kv_pairs: list[tuple[torch.Tensor, torch.Tensor]] = [
+                    (
+                        torch.zeros(
+                            (kv_l, num_blocks, block_size, hd_l), dtype=dtype, device=device
+                        ),
+                        torch.zeros(
+                            (kv_l, num_blocks, block_size, hd_l), dtype=dtype, device=device
+                        ),
+                    )
+                    for (kv_l, hd_l) in self._layer_kv_shape
+                ]
+                self._layer_storage: list[torch.Tensor] = []
+                self._storage = torch.empty(0, dtype=dtype, device=device)
+            elif self._is_legacy_kv_layout and not self._is_heterogeneous:
                 # Homogeneous fast path: allocate ONE rectangular tensor and
                 # view per-layer slices into it. Avoids transient 2x peak
                 # memory during init that a per-layer-then-stack approach
                 # would incur on large pools (Phi-3 / 7B+ models on M1).
                 kv_l, hd_l = self._layer_kv_shape[0]
                 self._storage = torch.zeros(
-                    num_layers,
-                    2,
-                    num_blocks,
-                    block_size,
-                    kv_l,
-                    hd_l,
+                    (num_layers, 2, num_blocks, block_size, kv_l, hd_l),
                     dtype=dtype,
                     device=device,
                 )
-                self._layer_storage: list[torch.Tensor] = [
-                    self._storage[layer_idx] for layer_idx in range(num_layers)
+                self._layer_storage = [self._storage[layer_idx] for layer_idx in range(num_layers)]
+                self._layer_kv_pairs = [
+                    (self._layer_storage[i][0], self._layer_storage[i][1])
+                    for i in range(num_layers)
                 ]
             elif self._is_legacy_kv_layout:
                 # Heterogeneous K/V (Gemma 4 31B): per-layer tensors of
@@ -360,8 +400,16 @@ class BlockPool:
                 # layer's tensor. Legacy `pool.storage` property raises on
                 # heterogeneous pools so `_storage` is a tiny placeholder.
                 self._layer_storage = [
-                    torch.zeros(2, num_blocks, block_size, kv_l, hd_l, dtype=dtype, device=device)
+                    torch.zeros(
+                        (2, num_blocks, block_size, kv_l, hd_l),
+                        dtype=dtype,
+                        device=device,
+                    )
                     for (kv_l, hd_l) in self._layer_kv_shape
+                ]
+                self._layer_kv_pairs = [
+                    (self._layer_storage[i][0], self._layer_storage[i][1])
+                    for i in range(num_layers)
                 ]
                 self._storage = torch.empty(0, dtype=dtype, device=device)
             else:
@@ -371,34 +419,31 @@ class BlockPool:
                 # block); the legacy K/V handles stay empty so the legacy
                 # accessors raise with a clear migration message.
                 self._layer_storage = []
+                self._layer_kv_pairs = []
                 self._storage = torch.empty(0, dtype=dtype, device=device)
             # Per-stream storage. For legacy K/V layers we ALIAS the
-            # `_layer_storage` rectangular slices (no extra memory); for
-            # MLA-style layers we allocate standalone tensors per stream.
-            # `_layer_streams_storage[layer_idx][stream_name]` always
-            # returns a `(num_blocks, block_size, num_kv_heads_s,
-            # head_dim_s)` tensor — same contract for both layouts.
+            # per-layer K/V tensors (no extra memory); for MLA-style layers
+            # we allocate standalone tensors per stream.
             self._layer_streams_storage: list[dict[str, torch.Tensor]] = []
             for layer_idx, streams in enumerate(self._layer_stream_specs):
                 streams_for_layer: dict[str, torch.Tensor] = {}
                 if (
                     len(streams) == 2
                     and {s.name for s in streams} == {"k", "v"}
-                    and self._layer_storage
+                    and self._layer_kv_pairs
                 ):
-                    # Alias the legacy K/V rectangular layout. layer_storage
-                    # for layer i has shape (2, num_blocks, block_size,
-                    # num_kv_heads, head_dim) — slice 0 is K, 1 is V.
-                    layer_t = self._layer_storage[layer_idx]
-                    streams_for_layer["k"] = layer_t[0]
-                    streams_for_layer["v"] = layer_t[1]
+                    k_t, v_t = self._layer_kv_pairs[layer_idx]
+                    streams_for_layer["k"] = k_t
+                    streams_for_layer["v"] = v_t
                 else:
                     for spec in streams:
+                        stream_shape = (
+                            (spec.num_kv_heads, num_blocks, block_size, spec.head_dim)
+                            if kv_layout == "heads_first"
+                            else (num_blocks, block_size, spec.num_kv_heads, spec.head_dim)
+                        )
                         streams_for_layer[spec.name] = torch.zeros(
-                            num_blocks,
-                            block_size,
-                            spec.num_kv_heads,
-                            spec.head_dim,
+                            stream_shape,
                             dtype=dtype,
                             device=device,
                         )
@@ -409,13 +454,17 @@ class BlockPool:
             self._rotation: torch.Tensor | None = None
             self._k_codebook: torch.Tensor | None = None
             self._v_codebook: torch.Tensor | None = None
+            self._k_midpoints: torch.Tensor | None = None
+            self._v_midpoints: torch.Tensor | None = None
             self._fp8_storage: torch.Tensor | None = None
             self._fp8_scales: torch.Tensor | None = None
             self._fp8_scales_initialized: torch.Tensor | None = None
+            self._fp8_scales_host: list[list[float | None]] = []
             self._nvfp4_storage: torch.Tensor | None = None
             self._nvfp4_block_scales: torch.Tensor | None = None
             self._nvfp4_global_sf: torch.Tensor | None = None
             self._nvfp4_initialized: torch.Tensor | None = None
+            self._nvfp4_global_sf_host: list[list[float | None]] = []
         elif kv_quant == "fp8":
             # FP8 e4m3fn paged storage with the same NHD layout the bf16
             # path uses, plus a per-(layer, side, kv_head) scale tensor.
@@ -439,16 +488,20 @@ class BlockPool:
             self._fp8_scales_initialized = torch.zeros(
                 num_layers, 2, dtype=torch.bool, device=device
             )
+            self._fp8_scales_host = [[None, None] for _ in range(num_layers)]
             self._compressed_storage = None
             self._scales_storage = None
             self._radii_storage = None
             self._rotation = None
             self._k_codebook = None
             self._v_codebook = None
+            self._k_midpoints = None
+            self._v_midpoints = None
             self._nvfp4_storage = None
             self._nvfp4_block_scales = None
             self._nvfp4_global_sf = None
             self._nvfp4_initialized = None
+            self._nvfp4_global_sf_host = []
             self._storage = torch.empty(0, dtype=dtype, device=device)
         elif kv_quant == "nvfp4":
             # NVFP4 paged storage. Two side-by-side tensors per (layer,
@@ -485,15 +538,19 @@ class BlockPool:
             )
             self._nvfp4_global_sf = torch.ones(num_layers, 2, dtype=torch.float32, device=device)
             self._nvfp4_initialized = torch.zeros(num_layers, 2, dtype=torch.bool, device=device)
+            self._nvfp4_global_sf_host = [[None, None] for _ in range(num_layers)]
             self._fp8_storage = None
             self._fp8_scales = None
             self._fp8_scales_initialized = None
+            self._fp8_scales_host = []
             self._compressed_storage = None
             self._scales_storage = None
             self._radii_storage = None
             self._rotation = None
             self._k_codebook = None
             self._v_codebook = None
+            self._k_midpoints = None
+            self._v_midpoints = None
             self._storage = torch.empty(0, dtype=dtype, device=device)
         else:
             # Both turbo4 and turbo3 pack 4 bits per element, so the
@@ -550,13 +607,17 @@ class BlockPool:
             # tensors are tiny (~96 bytes total) so we always allocate.
             self._k_codebook = lloyd_max_codebook(3, dtype=torch.float32, device=device)
             self._v_codebook = lloyd_max_codebook(4, dtype=torch.float32, device=device)
+            self._k_midpoints = (self._k_codebook[:-1] + self._k_codebook[1:]) * 0.5
+            self._v_midpoints = (self._v_codebook[:-1] + self._v_codebook[1:]) * 0.5
             self._fp8_storage = None
             self._fp8_scales = None
             self._fp8_scales_initialized = None
+            self._fp8_scales_host = []
             self._nvfp4_storage = None
             self._nvfp4_block_scales = None
             self._nvfp4_global_sf = None
             self._nvfp4_initialized = None
+            self._nvfp4_global_sf_host = []
             # No bf16 _storage in compressed mode; using `.storage` raises.
             self._storage = torch.empty(0, dtype=dtype, device=device)
 
@@ -565,6 +626,8 @@ class BlockPool:
         # through `read_compressed_block`).
         if not hasattr(self, "_layer_storage"):
             self._layer_storage = []
+        if not hasattr(self, "_layer_kv_pairs"):
+            self._layer_kv_pairs = []
         # `_layer_streams_storage` follows the same pattern: only the
         # uncompressed path populates it. The new stream accessors raise
         # on compressed pools (same surface as `storage_for_layer`).
@@ -623,6 +686,10 @@ class BlockPool:
         return self._attention_backend
 
     @property
+    def kv_layout(self) -> str:
+        return self._kv_layout
+
+    @property
     def layer_attention(self) -> list[LayerAttentionSpec]:
         return self._layer_attention
 
@@ -676,8 +743,7 @@ class BlockPool:
                 "pool has a non-standard stream layout; use "
                 "`storage_for_stream(layer_idx, name)` instead."
             )
-        layer_storage = self._layer_storage[layer_idx]
-        return layer_storage[0], layer_storage[1]
+        return self._layer_kv_pairs[layer_idx]
 
     # --- Stream-descriptor API (Stage C3) ---------------------------------
     # Generalizes the legacy K/V accessors. Every layer carries a list of
@@ -789,7 +855,10 @@ class BlockPool:
                 f"`view` only valid for uncompressed pool; got kv_quant={self._kv_quant!r}"
             )
         # Each view is shape (block_size, num_kv_heads, head_dim); writes go through.
-        return self._storage[layer_idx, 0, block_id], self._storage[layer_idx, 1, block_id]
+        k_layer, v_layer = self._layer_kv_pairs[layer_idx]
+        if self._kv_layout == "heads_first":
+            return k_layer[:, block_id].transpose(0, 1), v_layer[:, block_id].transpose(0, 1)
+        return k_layer[block_id], v_layer[block_id]
 
     def read_compressed_block(self, layer_idx: int, kv_idx: int, block_id: int) -> torch.Tensor:
         """Read one compressed block as a `(block_size, num_kv_heads, head_dim)` tensor.

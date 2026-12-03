@@ -281,6 +281,25 @@ class ContiguousFlashInferPlan:
         self.device = device
         self._wrapper: Any = None
         self._q_len = 0
+        self._pin = is_cuda_device(device)
+        total_pages = batch_size * self.pages_per_row
+        # Persistent host and device buffers avoid per-step `pin_memory()`
+        # allocations and `torch.cat` work inside `plan()`.
+        self._host_qo = torch.empty(batch_size + 1, dtype=torch.int32, pin_memory=self._pin)
+        self._host_indptr = torch.empty(batch_size + 1, dtype=torch.int32, pin_memory=self._pin)
+        self._host_last_page = torch.empty(batch_size, dtype=torch.int32, pin_memory=self._pin)
+        self._last_qo_len = -1
+        self._device_arange = torch.arange(total_pages, dtype=torch.int32, device=device)
+        self._cpu_arange = torch.arange(total_pages, dtype=torch.int32) if batch_size > 1 else None
+        self._host_indices = (
+            torch.empty(total_pages, dtype=torch.int32, pin_memory=self._pin)
+            if batch_size > 1
+            else None
+        )
+        self._device_indices = (
+            torch.empty(total_pages, dtype=torch.int32, device=device) if batch_size > 1 else None
+        )
+        self._copy_done: Any = None
 
     def plan(self, lengths: list[int], q_len: int, dtype: torch.dtype, scale: float) -> None:
         """Plan a step in which row `b` holds `lengths[b]` keys after a span of `q_len`.
@@ -294,8 +313,43 @@ class ContiguousFlashInferPlan:
             raise ValueError(f"got {len(lengths)} lengths for a batch of {self.batch_size}")
         if is_cuda_device(self.device) and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("plan before the CUDA graph capture, not inside it")
-        indptr, indices, last_page_len = page_index(lengths, self.pages_per_row)
-        qo_indptr = [row * q_len for row in range(self.batch_size + 1)]
+        if self._copy_done is not None:
+            self._copy_done.synchronize()
+
+        max_len = self.pages_per_row * PAGE_SIZE
+        if q_len != self._last_qo_len:
+            for row in range(self.batch_size + 1):
+                self._host_qo[row] = row * q_len
+            self._last_qo_len = q_len
+
+        self._host_indptr[0] = 0
+        total_used = 0
+        if self.batch_size == 1:
+            length = lengths[0]
+            if not 0 < length <= max_len:
+                raise ValueError(f"row 0: length {length} is outside 1..{max_len}")
+            pages = -(-length // PAGE_SIZE)
+            self._host_indptr[1] = pages
+            self._host_last_page[0] = length - (pages - 1) * PAGE_SIZE
+            device_indices = self._device_arange[:pages]
+        else:
+            assert self._cpu_arange is not None
+            assert self._host_indices is not None
+            assert self._device_indices is not None
+            for row, length in enumerate(lengths):
+                if not 0 < length <= max_len:
+                    raise ValueError(f"row {row}: length {length} is outside 1..{max_len}")
+                pages = -(-length // PAGE_SIZE)
+                first = row * self.pages_per_row
+                self._host_indices[total_used : total_used + pages] = self._cpu_arange[
+                    first : first + pages
+                ]
+                total_used += pages
+                self._host_indptr[row + 1] = total_used
+                self._host_last_page[row] = length - (pages - 1) * PAGE_SIZE
+            device_indices = self._device_indices[:total_used]
+            device_indices.copy_(self._host_indices[:total_used], non_blocking=self._pin)
+
         one_token = q_len == 1
         if one_token:
             wrapper = _decode_wrapper(
@@ -303,28 +357,12 @@ class ContiguousFlashInferPlan:
             )
         else:
             wrapper = _prefill_wrapper(self.device)
-        # FlashInfer reads the boundaries on the host and copies them into
-        # its buffers. From pinned memory the copies do not wait for the GPU,
-        # and the caching host allocator keeps each pinned block until its
-        # copy is done. It copies host indices with a blocking copy, so the
-        # indices go in on the device.
-        pin = is_cuda_device(self.device)
-
-        def host(values: list[int]) -> torch.Tensor:
-            tensor = torch.tensor(values, dtype=torch.int32)
-            return tensor.pin_memory() if pin else tensor
-
-        device_indices = (indices.pin_memory() if pin else indices).to(
-            self.device, non_blocking=pin
-        )
-        # A wrapper made inside a forward holds inference tensors, which
-        # only inference mode may write.
         with torch.inference_mode():
             wrapper.plan(
-                host(qo_indptr),
-                host(indptr),
+                self._host_qo,
+                self._host_indptr,
                 device_indices,
-                host(last_page_len),
+                self._host_last_page,
                 self.num_q_heads,
                 self.num_kv_heads,
                 self.head_dim,
@@ -334,8 +372,12 @@ class ContiguousFlashInferPlan:
                 sm_scale=scale,
                 q_data_type=dtype,
                 kv_data_type=dtype,
-                non_blocking=pin,
+                non_blocking=self._pin,
             )
+        if self._pin:
+            event = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            event.record()
+            self._copy_done = event
         self._wrapper = wrapper
         self._q_len = q_len
 

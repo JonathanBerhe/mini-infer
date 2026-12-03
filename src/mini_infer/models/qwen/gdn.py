@@ -57,6 +57,11 @@ from __future__ import annotations
 import torch
 from torch.nn import functional
 
+from mini_infer.models.qwen.gdn_prefill_kernel import (
+    gdn_chunk_recurrence_triton,
+    supports_gdn_prefill_kernel,
+)
+
 
 def gdn_gate(
     a_raw: torch.Tensor,
@@ -160,38 +165,67 @@ def gdn_chunkwise(
     beta_c = per_head_scalar(beta)
     g_cum = per_head_scalar(g).cumsum(dim=-1)
 
-    # decay[c, i] = exp(G_c - G_i) for c >= i, else 0. The upper triangle is
-    # masked before the exp, where its positive differences could overflow.
     device = qc.device
+    use_half = device.type == "cuda" and v.dtype in (torch.bfloat16, torch.float16)
+    compute_dtype = v.dtype if use_half else torch.float32
+
     causal = torch.tril(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=device))
     decay = (g_cum.unsqueeze(-1) - g_cum.unsqueeze(-2)).masked_fill(~causal, float("-inf")).exp()
 
     # B[c, i] = beta_c * exp(G_c - G_i) * <k_c, k_i> for c > i, and
     # T = (I + B)^{-1} diag(beta), as in `kda_chunkwise`.
-    gram = (kc @ kc.transpose(-1, -2)) * decay * beta_c.unsqueeze(-1)
-    gram = gram.tril(diagonal=-1)
+    if use_half:
+        kc_h = kc.to(compute_dtype)
+        qc_h = qc.to(compute_dtype)
+        vc_h = vc.to(compute_dtype)
+        kk = (kc_h @ kc_h.transpose(-1, -2)).float()
+        qk = (qc_h @ kc_h.transpose(-1, -2)).float()
+    else:
+        kk = kc @ kc.transpose(-1, -2)
+        qk = qc @ kc.transpose(-1, -2)
+    gram = (kk * decay * beta_c.unsqueeze(-1)).tril(diagonal=-1)
     identity = torch.eye(chunk_size, dtype=torch.float32, device=device)
     transform = torch.linalg.solve_triangular(
         gram + identity, torch.diag_embed(beta_c), upper=False, unitriangular=True
     )
-    w = transform @ (g_cum.exp().unsqueeze(-1) * kc)  # decay-adjusted keys entering the state
-    u = transform @ vc  # values with in-chunk overwrites folded in
-
-    # Everything the chunk loop reads that does not depend on the state.
-    attn = (qc @ kc.transpose(-1, -2)) * decay  # in-chunk attention, c >= i
-    q_decayed = qc * g_cum.exp().unsqueeze(-1)
-    end = g_cum[..., -1:]
-    k_to_end = kc * (end - g_cum).exp().unsqueeze(-1)  # each key decayed to the chunk end
-    end_decay = end.exp().unsqueeze(-1)  # (batch, heads, chunks, 1, 1)
+    g_exp = g_cum.exp().unsqueeze(-1)
+    if use_half:
+        t_h = transform.to(compute_dtype)
+        w = t_h @ (g_exp * kc).to(compute_dtype)
+        u = t_h @ vc_h
+        attn = (qk * decay).to(compute_dtype)
+        q_decayed = (qc * g_exp).to(compute_dtype)
+        end = g_cum[..., -1:]
+        k_to_end = (kc * (end - g_cum).exp().unsqueeze(-1)).to(compute_dtype)
+    else:
+        w = transform @ (g_exp * kc)
+        u = transform @ vc
+        attn = qk * decay
+        q_decayed = qc * g_exp
+        end = g_cum[..., -1:]
+        k_to_end = kc * (end - g_cum).exp().unsqueeze(-1)
+    end_decay = end.exp()
 
     state = qc.new_zeros(batch, num_heads, dim_k, dim_v)
     if initial_state is not None:
         state = state + initial_state.float()
-    out = torch.empty_like(vc)
-    for n in range(num_chunks):
-        v_adjusted = u[:, :, n] - w[:, :, n] @ state
-        out[:, :, n] = q_decayed[:, :, n] @ state + attn[:, :, n] @ v_adjusted
-        state = state * end_decay[:, :, n] + k_to_end[:, :, n].transpose(-1, -2) @ v_adjusted
+
+    if supports_gdn_prefill_kernel(device, chunk_size, dim_k, dim_v):
+        out, state = gdn_chunk_recurrence_triton(
+            w, u, q_decayed, attn, k_to_end, end_decay.squeeze(-1), state
+        )
+    else:
+        end_decay_5d = end_decay.unsqueeze(-1)
+        out = torch.empty_like(vc)
+        w_f = w.float() if use_half else w
+        u_f = u.float() if use_half else u
+        q_f = q_decayed.float() if use_half else q_decayed
+        a_f = attn.float() if use_half else attn
+        k_f = k_to_end.float() if use_half else k_to_end
+        for n in range(num_chunks):
+            v_adjusted = u_f[:, :, n] - w_f[:, :, n] @ state
+            out[:, :, n] = q_f[:, :, n] @ state + a_f[:, :, n] @ v_adjusted
+            state = state * end_decay_5d[:, :, n] + k_f[:, :, n].transpose(-1, -2) @ v_adjusted
 
     out_flat = out.permute(0, 2, 3, 1, 4).reshape(batch, total, num_heads, dim_v)[:, :seq_len]
     return out_flat.to(v.dtype), state

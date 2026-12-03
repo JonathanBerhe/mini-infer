@@ -41,6 +41,42 @@ from __future__ import annotations
 
 import torch
 
+# Max elements for one unchunked `(B, T, n_topk, c)` gather buffer (~512 MB in bf16).
+_HCA_GATHER_ELEM_LIMIT = 256 * 1024 * 1024
+_HCA_Q_CHUNK = 512
+
+
+def _hca_mqa_chunk(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sink_logits_f32: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    softmax_scale: float,
+    batch_idx: torch.Tensor,
+    use_half: bool,
+) -> torch.Tensor:
+    """Compute HCA MQA with sink over a query slice `(B, T_c, n_h, c)`."""
+    bsz, seqlen, n_h, _ = q.shape
+    is_padding = topk_idxs < 0  # (B, T_c, n_topk)
+    safe_idxs = topk_idxs.clamp(min=0)
+    # Direct batch indexing avoids expanding `kv` to `(B, T_c, n_kv, c)`.
+    gathered = kv[batch_idx, safe_idxs]  # (B, T_c, n_topk, c)
+
+    if use_half:
+        scores = torch.matmul(q, gathered.transpose(-1, -2)).float() * softmax_scale
+    else:
+        scores = torch.matmul(q.float(), gathered.float().transpose(-1, -2)) * softmax_scale
+    scores = scores.masked_fill(is_padding.unsqueeze(2), float("-inf"))
+
+    sink_col = sink_logits_f32.view(1, 1, n_h, 1).expand(bsz, seqlen, n_h, 1)
+    weights = torch.cat([scores, sink_col], dim=-1).softmax(dim=-1)[..., :-1]
+
+    if use_half:
+        out = torch.matmul(weights.to(q.dtype), gathered)
+    else:
+        out = torch.matmul(weights, gathered.float()).to(q.dtype)
+    return out
+
 
 def hca_mqa_with_sink(
     q: torch.Tensor,
@@ -49,17 +85,11 @@ def hca_mqa_with_sink(
     topk_idxs: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Sparse-gather MQA with per-head sink. Shared K=V tensor.
+    """Sparse-gather MQA with per-head sink and shared K=V tensor.
 
-    Args:
-        q:           `(B, T, n_h, c)`
-        kv:          `(B, n_kv, c)` — single shared head, used as both K and V.
-        sink_logits: `(n_h,)` per-head learnable logit added to the softmax denominator.
-        topk_idxs:   `(B, T, n_topk)` int positions into `kv` (`-1` = padding).
-        softmax_scale: scalar multiplier on the QK^T scores.
-
-    Returns:
-        `(B, T, n_h, c)` attention output.
+    Chunks along the query axis on long prefills so the gathered `(B, T, n_topk, c)`
+    buffer stays bounded instead of overflowing GPU memory. Uses tensor-core
+    batched matmuls on CUDA half inputs while keeping softmax in fp32.
     """
     bsz, seqlen, n_h, c = q.shape
     if kv.shape[0] != bsz or kv.shape[2] != c:
@@ -73,27 +103,24 @@ def hca_mqa_with_sink(
             f"topk_idxs leading shape {tuple(topk_idxs.shape[:2])} != (B={bsz}, T={seqlen})"
         )
 
-    # Gather kv at topk_idxs. `-1` indices map to position 0 (placeholder);
-    # the corresponding scores are forced to `-inf` so the softmax ignores them.
-    is_padding = topk_idxs < 0  # (B, T, n_topk)
-    safe_idxs = topk_idxs.clamp(min=0)  # (B, T, n_topk)
-    # Expand kv to (B, T, n_kv, c) broadcasted, then gather along the n_kv axis.
-    expanded_idxs = safe_idxs.unsqueeze(-1).expand(-1, -1, -1, c)  # (B, T, n_topk, c)
-    kv_expanded = kv.unsqueeze(1).expand(-1, seqlen, -1, -1)  # (B, T, n_kv, c)
-    gathered = torch.gather(kv_expanded, dim=2, index=expanded_idxs)  # (B, T, n_topk, c)
+    n_topk = topk_idxs.shape[2]
+    use_half = q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and kv.dtype == q.dtype
+    sink_logits_f32 = sink_logits.float()
+    batch_idx = torch.arange(bsz, device=q.device).view(bsz, 1, 1)
 
-    # Scores in fp32 for numerical parity with the reference kernel
-    # (which accumulates in fp32 even when q/k are bf16).
-    scores = torch.einsum("bthd,btkd->bhtk", q.float(), gathered.float()) * softmax_scale
-    scores = scores.masked_fill(is_padding.unsqueeze(1), float("-inf"))
+    if seqlen <= _HCA_Q_CHUNK or bsz * seqlen * n_topk * c <= _HCA_GATHER_ELEM_LIMIT:
+        return _hca_mqa_chunk(q, kv, sink_logits_f32, topk_idxs, softmax_scale, batch_idx, use_half)
 
-    # Concat one sink "key" per head: logit = sink_logits[h], value = 0.
-    sink_col = sink_logits.float().view(1, n_h, 1, 1).expand(bsz, -1, seqlen, 1)  # (B, n_h, T, 1)
-    scores_with_sink = torch.cat([scores, sink_col], dim=-1)  # (B, n_h, T, n_topk + 1)
-
-    weights = scores_with_sink.softmax(dim=-1)  # fp32 softmax
-    weights = weights[..., :-1]  # drop the sink column (its value is 0)
-
-    # Output = weights · V (V = gathered, same as K).
-    out = torch.einsum("bhtk,btkd->bthd", weights, gathered.float())
-    return out.to(q.dtype)
+    out = torch.empty_like(q)
+    for start in range(0, seqlen, _HCA_Q_CHUNK):
+        end = min(start + _HCA_Q_CHUNK, seqlen)
+        out[:, start:end] = _hca_mqa_chunk(
+            q[:, start:end],
+            kv,
+            sink_logits_f32,
+            topk_idxs[:, start:end],
+            softmax_scale,
+            batch_idx,
+            use_half,
+        )
+    return out

@@ -40,7 +40,11 @@ import torch
 from torch import nn
 from torch.nn import functional
 
-from mini_infer.cache.contiguous_attention import contiguous_backend, plan_contiguous_step
+from mini_infer.cache.contiguous_attention import (
+    contiguous_attention,
+    contiguous_backend,
+    plan_contiguous_step,
+)
 from mini_infer.models import register_model
 from mini_infer.models.base import BaseCausalLM, KVCacheDims
 from mini_infer.models.blocks.moe.glm_moe_gate import GlmNoAuxTcGate
@@ -55,6 +59,10 @@ from mini_infer.models.nemotron_h.mamba2 import (
     mamba_conv_step,
     ssd_chunked,
     ssd_recurrent,
+)
+from mini_infer.models.nemotron_h.mamba2_decode_kernel import (
+    mamba2_decode_step,
+    supports_mamba2_decode_kernel,
 )
 from mini_infer.models.nemotron_h.state_cache import (
     NemotronAttentionLayerState,
@@ -315,6 +323,39 @@ class _NemotronMamba2Mixer(nn.Module):
             self.in_proj(hidden), [inner, cfg.mamba_conv_channels, heads], dim=-1
         )
         decode = layer_state is not None and seq_len == 1
+        if (
+            decode
+            and layer_state is not None
+            and supports_mamba2_decode_kernel(hidden.device)
+            and layer_state.ssm.dtype == torch.float32
+            and layer_state.ssm.is_contiguous()
+            and layer_state.conv.is_contiguous()
+            and (head_dim & (head_dim - 1)) == 0
+            and (cfg.ssm_state_size & (cfg.ssm_state_size - 1)) == 0
+            and (cfg.conv_kernel & (cfg.conv_kernel - 1)) == 0
+            and (inner % cfg.n_groups) == 0
+        ):
+            normed = mamba2_decode_step(
+                gate[:, 0],
+                xbc[:, 0],
+                dt_raw[:, 0],
+                layer_state.conv,
+                self.conv1d.weight,
+                self.conv1d.bias,
+                self.dt_bias,
+                self.A_log,
+                self.D,
+                layer_state.ssm,
+                self.norm.weight,
+                heads=heads,
+                head_dim=head_dim,
+                n_groups=cfg.n_groups,
+                state_size=cfg.ssm_state_size,
+                norm_eps=cfg.norm_eps,
+                time_step_limit=cfg.time_step_limit,
+            )
+            fused_out: torch.Tensor = self.out_proj(normed.unsqueeze(1))
+            return fused_out
         if layer_state is not None and decode:
             conved, new_conv = mamba_conv_step(
                 xbc[:, 0], self.conv1d.weight, self.conv1d.bias, layer_state.conv
@@ -347,7 +388,14 @@ class _NemotronMamba2Mixer(nn.Module):
             y, final_state = ssd_recurrent(x, dt, a, b, c, initial_state=initial)
         else:
             y, final_state = ssd_chunked(
-                x, dt, a, b, c, chunk_size=cfg.chunk_size, initial_state=initial
+                x,
+                dt,
+                a,
+                b,
+                c,
+                chunk_size=cfg.chunk_size,
+                initial_state=initial,
+                compute_dtype=hidden.dtype,
             )
         if layer_state is not None:
             layer_state.ssm.copy_(final_state)
@@ -397,7 +445,17 @@ class _NemotronAttention(nn.Module):
             rows = torch.arange(batch, device=hidden.device).view(batch, 1)
             layer_state.k[rows, positions] = key.to(layer_state.k.dtype)
             layer_state.v[rows, positions] = value.to(layer_state.v.dtype)
-            if contiguous_backend(layer_state.k) == "flashinfer":
+            backend = contiguous_backend(layer_state.k)
+            if backend == "flash_attn":
+                attn = contiguous_attention(
+                    query.transpose(1, 2),
+                    layer_state.k,
+                    layer_state.v,
+                    positions[:, -1] + 1,
+                    head_dim**-0.5,
+                )
+                return self._project(attn)
+            if backend == "flashinfer":
                 # Reads each row only up to its last written key, with no
                 # mask and no per-head copy of K and V.
                 if layer_state.plan is None:
@@ -579,7 +637,7 @@ class _NemotronBlock(nn.Module):
     def __init__(self, cfg: NemotronHConfig, kind: str) -> None:
         super().__init__()
         self.kind = kind
-        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps, fused=True)
         self.mixer: nn.Module
         if kind == MAMBA:
             self.mixer = _NemotronMamba2Mixer(cfg)
@@ -611,7 +669,7 @@ class _NemotronBackbone(nn.Module):
         super().__init__()
         self.embeddings = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList(_NemotronBlock(cfg, kind) for kind in cfg.layer_types)
-        self.norm_f = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
+        self.norm_f = RMSNorm(cfg.hidden_size, eps=cfg.norm_eps, fused=True)
 
 
 @register_model
@@ -638,12 +696,16 @@ class NemotronHForCausalLM(BaseCausalLM):
         state_cache: NemotronHStateCache | None,
         row_starts: torch.Tensor,
         kv_len: int | None = None,
+        *,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """`kv_len`: cache length after this span, for cached spans of 2+ tokens."""
         hidden = self.backbone.embeddings(input_ids)
         for layer_idx, block in enumerate(self.backbone.layers):
             layer_state = state_cache.layer(layer_idx) if state_cache is not None else None
             hidden = block(hidden, layer_state, row_starts, kv_len)
+        if last_token_only:
+            hidden = hidden[:, -1:, :]
         hidden = self.backbone.norm_f(hidden)
         logits: torch.Tensor = self.lm_head(hidden)
         return logits
@@ -689,11 +751,17 @@ class NemotronHForCausalLM(BaseCausalLM):
         )
 
     def forward_prefill_with_cache(
-        self, input_ids: torch.Tensor, *, state_cache: NemotronHStateCache
+        self,
+        input_ids: torch.Tensor,
+        *,
+        state_cache: NemotronHStateCache,
+        last_token_only: bool = False,
     ) -> torch.Tensor:
         """Cache-aware prefill of `(B, T)`, continuing from `state_cache.start_pos`.
 
-        The caller advances `state_cache.start_pos` by `T` afterwards.
+        The caller advances `state_cache.start_pos` by `T` afterwards. When
+        `last_token_only` is True, only the final position passes through `norm_f`
+        and `lm_head`, returning `(B, 1, vocab)`.
         """
         self._check_cache(state_cache)
         batch, seq_len = input_ids.shape
@@ -703,7 +771,7 @@ class NemotronHForCausalLM(BaseCausalLM):
         )
         end = state_cache.start_pos + seq_len
         self._plan_attention(state_cache, [end] * batch, seq_len)
-        return self._run(input_ids, state_cache, row_starts, end)
+        return self._run(input_ids, state_cache, row_starts, end, last_token_only=last_token_only)
 
     def forward_decode_with_cache(
         self, input_id: torch.Tensor, *, start_pos: int, state_cache: NemotronHStateCache

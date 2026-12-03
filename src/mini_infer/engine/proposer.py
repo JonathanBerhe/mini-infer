@@ -35,6 +35,7 @@ class DraftStats:
     confidence_observations: list[tuple[float, bool]] = dataclasses.field(default_factory=list)
     room_clamped_rounds: int = 0
     room_clamped_committed: int = 0
+    scheduler_cut_tokens: int = 0
 
     @property
     def mean_acceptance_length(self) -> float:
@@ -81,6 +82,7 @@ class DraftStats:
             survived_by_position=tuple(survived),
             room_clamped_rounds=self.room_clamped_rounds,
             room_clamped_committed=self.room_clamped_committed,
+            scheduler_cut=self.scheduler_cut_tokens,
         )
 
 
@@ -101,6 +103,7 @@ class SpecSummary:
     survived_by_position: tuple[int, ...]
     room_clamped_rounds: int = 0
     room_clamped_committed: int = 0
+    scheduler_cut: int = 0
 
     @property
     def tau(self) -> float:
@@ -136,6 +139,7 @@ class SpecSummary:
             ),
             room_clamped_rounds=sum(s.room_clamped_rounds for s in summaries),
             room_clamped_committed=sum(s.room_clamped_committed for s in summaries),
+            scheduler_cut=sum(s.scheduler_cut for s in summaries),
         )
 
 

@@ -134,7 +134,7 @@ class GroupedQueryAttention(nn.Module):
         # operates on the un-k_normed, un-RoPE'd K tensor). Gemma 4's v_norm
         # uses `with_scale=False` so it's a pure RMS rescale.
         if self.v_norm is not None:
-            value_states = self.v_norm(value_states)
+            value_states = self.v_norm(value_states.contiguous())
 
         cos, sin = position_embeddings
         queries_packed = self._rope_and_append(
@@ -185,7 +185,7 @@ class GroupedQueryAttention(nn.Module):
         `apply_rotary_pos_emb` and append through `append_kv_packed`.
         """
         pool = past_key_values._pool
-        if pool.kv_quant is None:
+        if pool.kv_quant is None and pool.kv_layout == "nhd":
             q_packed = query_states.squeeze(0)
             k_packed = key_states.squeeze(0)
             v_packed = value_states.squeeze(0)

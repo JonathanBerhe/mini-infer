@@ -175,6 +175,81 @@ if _TRITON_AVAILABLE:
         gated = normed * (z * tl.sigmoid(z))
         tl.store(out_ptr + (row * num_v_heads + head) * HEAD_V + offs_v, gated.to(model_dtype))
 
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _recurrent_update_tiled_kernel(  # type: ignore[no-untyped-def]
+        conved_ptr,
+        a_ptr,
+        b_ptr,
+        a_log_ptr,
+        dt_bias_ptr,
+        state_ptr,
+        raw_out_ptr,
+        channels,
+        num_v_heads,
+        head_ratio,
+        key_dim,
+        q_scale,
+        HEAD_K: tl.constexpr,
+        HEAD_V: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ) -> None:
+        """Tile the state update along HEAD_V to cut register pressure and raise SM occupancy."""
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
+        v_tile = tl.program_id(2)
+        key_head = head // head_ratio
+        offs_k = tl.arange(0, HEAD_K)
+        offs_v = v_tile * BLOCK_V + tl.arange(0, BLOCK_V)
+
+        base = conved_ptr + row * channels
+        q = tl.load(base + key_head * HEAD_K + offs_k).to(tl.float32)
+        k = tl.load(base + key_dim + key_head * HEAD_K + offs_k).to(tl.float32)
+        v = tl.load(base + 2 * key_dim + head * HEAD_V + offs_v).to(tl.float32)
+        q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6) * q_scale
+        k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
+
+        a = tl.load(a_ptr + row * num_v_heads + head).to(tl.float32)
+        a = a + tl.load(dt_bias_ptr + head).to(tl.float32)
+        softplus = tl.where(a > 20.0, a, _log1p(tl.exp(a)))
+        decay = tl.exp(-tl.exp(tl.load(a_log_ptr + head).to(tl.float32)) * softplus)
+        b = tl.load(b_ptr + row * num_v_heads + head).to(tl.float32)
+        beta = tl.sigmoid(b).to(b_ptr.dtype.element_ty).to(tl.float32)
+
+        state_tile = (
+            state_ptr + ((row * num_v_heads + head) * HEAD_K + offs_k[:, None]) * HEAD_V
+        ) + offs_v[None, :]
+        state = tl.load(state_tile) * decay
+        predicted = tl.sum(k[:, None] * state, axis=0)
+        state = state + (beta * k)[:, None] * (v - predicted)[None, :]
+        tl.store(state_tile, state)
+        o = tl.sum(q[:, None] * state, axis=0)
+        tl.store(raw_out_ptr + (row * num_v_heads + head) * HEAD_V + offs_v, o)
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _gated_rmsnorm_kernel(  # type: ignore[no-untyped-def]
+        raw_out_ptr,
+        z_ptr,
+        norm_weight_ptr,
+        out_ptr,
+        num_v_heads,
+        rms_eps,
+        HEAD_V: tl.constexpr,
+    ) -> None:
+        """Apply SiLU-gated RMSNorm to the readout from `_recurrent_update_tiled_kernel`."""
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
+        offs_v = tl.arange(0, HEAD_V)
+        model_dtype = out_ptr.dtype.element_ty
+        idx = (row * num_v_heads + head) * HEAD_V + offs_v
+
+        o = tl.load(raw_out_ptr + idx).to(model_dtype).to(tl.float32)
+        normed = o * tl.rsqrt(tl.sum(o * o, axis=0) / HEAD_V + rms_eps)
+        weight = tl.load(norm_weight_ptr + offs_v).to(tl.float32)
+        normed = (weight * normed.to(model_dtype).to(tl.float32)).to(model_dtype).to(tl.float32)
+        z = tl.load(z_ptr + idx).to(tl.float32)
+        gated = normed * (z * tl.sigmoid(z))
+        tl.store(out_ptr + idx, gated.to(model_dtype))
+
 
 def gdn_decode_step(
     mixed: torch.Tensor,
@@ -230,6 +305,40 @@ def gdn_decode_step(
         mixed, conv_state, conv_weight, conved, channels, KERNEL=kernel, BLOCK=_CONV_BLOCK
     )
     out = torch.empty(batch, num_v_heads * head_v_dim, dtype=mixed.dtype, device=mixed.device)
+    if head_v_dim >= 64 and head_k_dim >= 64:
+        block_v = 32
+        raw_out = torch.empty(
+            batch, num_v_heads * head_v_dim, dtype=torch.float32, device=mixed.device
+        )
+        _recurrent_update_tiled_kernel[(batch, num_v_heads, head_v_dim // block_v)](
+            conved,
+            a_raw,
+            b_raw,
+            a_log,
+            dt_bias,
+            recurrent_state,
+            raw_out,
+            channels,
+            num_v_heads,
+            num_v_heads // num_k_heads,
+            num_k_heads * head_k_dim,
+            head_k_dim**-0.5,
+            HEAD_K=head_k_dim,
+            HEAD_V=head_v_dim,
+            BLOCK_V=block_v,
+            num_warps=4,
+        )
+        _gated_rmsnorm_kernel[(batch, num_v_heads)](
+            raw_out,
+            z,
+            norm_weight,
+            out,
+            num_v_heads,
+            rms_eps,
+            HEAD_V=head_v_dim,
+            num_warps=2,
+        )
+        return out
     _recurrent_step_kernel[(batch, num_v_heads)](
         conved,
         a_raw,
