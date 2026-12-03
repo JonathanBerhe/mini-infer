@@ -38,6 +38,12 @@ cuda = [
 tpu = [
     "jax>=0.4",
 ]
+# Optional C++/CUDA backend for fast grammar-guided structured outputs.
+# Omitted from base installs so CPU CI and macOS stay pure Python; imports
+# are try/except guarded and fall back to PythonFSMBackend.
+structured = [
+    "xgrammar>=0.1.18",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mini_infer"]
@@ -121,6 +127,11 @@ follow_imports = "skip"
 # the `jax = None` fallback bindings type-check on non-JAX installs.
 [[tool.mypy.overrides]]
 module = ["jax", "jax.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["xgrammar", "xgrammar.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

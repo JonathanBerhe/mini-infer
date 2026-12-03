@@ -60,6 +60,7 @@ from mini_infer.engine.model_runner import (
 )
 from mini_infer.engine.sampler import LogitsProcessor, SamplingParams
 from mini_infer.engine.state_cache_generator import StateCacheGenerator
+from mini_infer.engine.structured import make_response_format_resolver
 from mini_infer.exceptions import EngineNotRunningError, RequestFailedError
 from mini_infer.models import architecture_uses_state_cache
 from mini_infer.scheduler import (
@@ -92,6 +93,15 @@ if _PD_MODE not in {"serial", "parallel"}:
 # default for that path; set MINI_INFER_PREFIX_SHARING=0 to disable under memory
 # pressure. No effect on the PagedKVCache path (which has its own prefix cache).
 _PREFIX_SHARING = os.environ.get("MINI_INFER_PREFIX_SHARING", "1").lower() in {"1", "true", "yes"}
+
+# Structured-output grammar backend for `response_format`: "auto" (xgrammar when
+# installed, else pure-Python FSM), "fsm", "xgrammar", or "off".
+_GRAMMAR_BACKEND = os.environ.get("MINI_INFER_GRAMMAR_BACKEND", "auto").lower()
+if _GRAMMAR_BACKEND not in {"auto", "fsm", "xgrammar", "off"}:
+    raise ValueError(
+        "MINI_INFER_GRAMMAR_BACKEND must be 'auto', 'fsm', 'xgrammar', or 'off'; "
+        f"got {_GRAMMAR_BACKEND!r}"
+    )
 
 # Default bind is loopback; set MINI_INFER_HOST=0.0.0.0 (or a specific
 # interface) to expose. Pairing with MINI_INFER_API_KEY for any non-loopback
@@ -181,6 +191,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             scheduler = ContinuousScheduler(runner)
     scheduler.start()
     app.state.scheduler = scheduler
+    if _GRAMMAR_BACKEND != "off":
+        app.state.response_format_resolver = make_response_format_resolver(
+            scheduler.tokenizer,
+            backend=_GRAMMAR_BACKEND,  # type: ignore[arg-type]
+        )
+    else:
+        app.state.response_format_resolver = None
     try:
         yield
     finally:
