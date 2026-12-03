@@ -34,7 +34,10 @@ from mini_infer.distributed.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from mini_infer.distributed.loader import load_state_dict_with_tp
+from mini_infer.distributed.loader import (
+    load_safetensors_streaming_with_tp,
+    load_state_dict_with_tp,
+)
 
 __all__ = [
     "ColumnParallelLinear",
@@ -51,5 +54,6 @@ __all__ = [
     "get_world_size",
     "init_distributed",
     "is_initialized",
+    "load_safetensors_streaming_with_tp",
     "load_state_dict_with_tp",
 ]
