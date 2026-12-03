@@ -1,17 +1,18 @@
 # NVIDIA GPU kernel optimizations across all model families
 
-Date: 2026-12-02
+Date: 2026-12-02 (updated 2026-12-03 with Wave 4 and full 12-model metrics)
 Hardware: one NVIDIA H100 80GB HBM3 (compute capability 9.0, 132 SMs) and
 one NVIDIA B200 (compute capability 10.0, 148 SMs), on Modal
 Software on both GPUs: CUDA 13.2, torch 2.14.1+cu132, Triton 3.8.0,
 FlashInfer 0.6.10, transformers 5.14.0, no flash-attn
-Commits: `2a8ede4` (Wave 1), `a9d120a` (Wave 2), `bc24e1c` (Wave 3), on
-branch `modal_gpu_performance_tests`
+Branch: `modal_gpu_performance_tests` (Waves 1 to 4)
 
 ## Summary
 
-Three waves of changes target GPU kernel latency, host synchronization, and
-CUDA graph coverage across all 13 model families in mini-infer.
+Four waves of changes target GPU kernel latency, host synchronization, and
+CUDA graph coverage across all 13 model families in mini-infer. See
+[2026-12-03-model-metrics.md](2026-12-03-model-metrics.md) for the full
+12-model end-to-end TTFT, decode, and throughput refresh on H100 and B200.
 
 - Wave 1 (`2a8ede4`) removes hot-path host syncs and adds per-layer
   FlashInfer dispatch for Gemma 4. It switches pure-decode FlashInfer CUDA
@@ -29,6 +30,13 @@ CUDA graph coverage across all 13 model families in mini-infer.
   MiniMax-M3 MSA decode by default. It also adds Triton prefill kernels for
   GDN and Mamba-2 SSD, chunks DeepSeek-V4 HCA and Indexer prefill, and wires
   Kimi K3 packed MXFP4 experts plus Kimi K3.1 Pro sparse DSA decode.
+- Wave 4 adds fused Triton KDA decode and chunkwise prefill kernels plus
+  decode CUDA graphs for Kimi Linear and Kimi K3. It adds a Split-KV Triton
+  512-dim paged attention kernel and heterogeneous-KV CUDA graphs for Gemma 4,
+  and raises the secondary FlashInfer workspace to 256 MiB for B200 prefill.
+  It also adds fused sparse prefill Triton kernels for GLM-5.2/5.3 DSA,
+  Kimi K3.1 Pro DSA, and MiniMax-M3 MSA, captures the DSpark drafter CUDA
+  graph, and tunes DeepSeek-V4 HCA and Indexer chunk sizes to 512.
 
 ## End-to-end model results
 
@@ -44,7 +52,10 @@ All times are median latency in milliseconds per step unless noted.
 | Qwen3-8B, FP8 KV decode B=16 (graph) | B200 | 99.83 ms | 7.74 ms | 12.9x | graph matches eager |
 | Qwen3-8B, INT8 W8A16 decode B=16 (graph) | H100 | 8.88 ms | 7.25 ms | 1.22x | faster than bf16 graph (8.92 ms) |
 | Qwen3-8B, TurboQuant `turbo3` B=1, ctx 1k | H100 | 155.4 ms | 36.72 ms | 4.23x | syncs 362 to 11, V2b cos 0.9993 |
-| Qwen3-4B + DSpark, 64 greedy tokens | H100 | 766.1 ms (83.5 tok/s) | 262.6 ms (243.7 tok/s) | 2.92x | exact vs eager, 1.16x vs target graph |
+| Gemma 4 31B, end-to-end 16-req throughput (graph) | B200 | 67 tok/s | 665 tok/s | 9.93x | FlashInfer sliding + 512-dim Triton, decode and prefill graphs |
+| Kimi Linear 48B-A3B, end-to-end decode B=1 (graph) | B200 | 2.1 tok/s | 132.7 tok/s | 63.2x | Triton KDA + Flash SDPA MLA + decode graph |
+| Kimi Linear 48B-A3B, end-to-end TTFT T=1k | B200 | 3,375 ms | 126.1 ms | 26.8x | Triton chunkwise KDA + Flash SDPA MLA |
+| Qwen3-4B + DSpark, 64 greedy tokens (both graphs) | H100 | 766.1 ms (83.5 tok/s) | 228.8 ms (279.7 tok/s) | 3.35x | exact vs eager, 1.43x vs target graph (326.1 ms) |
 | DeepSeek-V2-Lite, prefill T=1k | H100 | 875.28 ms | 53.21 ms | 16.5x | Flash SDPA MLA prefill |
 | DeepSeek-V2-Lite, decode B=16, ctx 1k | H100 | 528.41 ms | 59.33 ms | 8.91x | absorbed MLA decode |
 | GLM-5.3 2L FP8, decode B=16, ctx 1k | H100 | 57.67 ms | 15.41 ms | 3.74x | absorbed sparse DSA decode |
@@ -85,6 +96,13 @@ CUDA graphs brought those steps to 2.10 ms and 2.58 ms.
 | Kimi K3.1 Pro sparse DSA decode (B=16, ctx 4k) | H100 | - | 1.46 ms | - | finite, matches mask ref |
 | Kimi K3 packed MXFP4 experts (B=16) | H100 | bf16 0.806 ms | fp4 0.921 ms | 4x smaller weights | cos 1.0 |
 | Kimi K3 packed W4A8 experts (B=16) | B200 | bf16 0.742 ms | w4a8 0.876 ms | 4x smaller weights | cos 0.9989 |
+| `kda_decode_step_triton` Kimi Linear (B=16) | H100 | 0.801 ms | 0.279 ms | 2.87x | cos 1.0, max diff 9.8e-4 |
+| `kda_decode_step_triton` Kimi K3 (B=16) | H100 | 0.760 ms | 0.278 ms | 2.73x | cos 1.0, max diff 2.0e-3 |
+| `kda_chunkwise_triton` prefill (`T=1024`) | H100 | 55.831 ms | 4.705 ms | 11.87x | out cos 1.0, state cos 1.0 |
+| `wide_head_paged_attention` decode (`d=512`, B=16, ctx 1k) | H100 | 1.939 ms | 0.159 ms | 12.19x | cos 1.0, max diff 1.6e-2 |
+| `msa_paged_prefill_triton` (64q/4kv/128d, `T=2048`) | H100 | 7.696 ms | 1.158 ms | 6.65x | cos 0.999998, max diff 7.8e-3 |
+| `dsa_sparse_prefill_triton` GLM-5.3 (`T=2048, k=512`) | H100 | 10.804 ms | 10.725 ms | 1.01x, O(T*k) mem | cos 1.0, max diff 2.0e-3 |
+| `dsa_sparse_prefill_triton` Kimi K3.1 (`T=2048, k=512`) | H100 | 4.547 ms | 4.545 ms | 1.00x, O(T*k) mem | cos 1.0, max diff 2.0e-3 |
 
 ## Key engineering changes
 
@@ -93,12 +111,15 @@ CUDA graphs brought those steps to 2.10 ms and 2.58 ms.
 - `PagedDecodeGraph` shares one CUDA graph memory pool across all captured
   batch buckets and uses `backend="fa2"` for pure-decode FlashInfer plans
   (`step.rows == step.slots`).
-- `FlashInferPagedBackend` plans each distinct sliding window size in a
-  separate 64 MiB workspace buffer, so hybrid sliding and global models such
-  as Gemma 3 capture full decode CUDA graphs.
+- `FlashInferPagedBackend` plans each distinct `(window, num_kv_heads, head_dim)`
+  combination in a separate 256 MiB secondary workspace buffer. That workspace size
+  prevents B200 FlashInfer `aligned_alloc` failures on Gemma 3 and Gemma 4 prefill,
+  and lets hybrid sliding-window models capture decode CUDA graphs.
 - Gemma 4 removes its model-wide `"torch"` override. Sliding layers with
-  `head_dim <= 256` run on FlashInfer, and global layers with `head_dim = 512`
-  run on CUDA SDPA through `packed_attention_torch`.
+  `head_dim <= 256` run on FlashInfer. Global layers with `head_dim = 512` run
+  on `wide_head_attention.py` (Split-KV Triton CSR-paged decode) for decode and
+  CUDA graph steps, and on CUDA SDPA for eager prefill. `PagedDecodeGraph` now
+  captures heterogeneous-KV models such as Gemma 4 end to end.
 - `BlockPool` caches FP8 and NVFP4 scale tensors on the host and vectorizes
   FP8 block writes, which removes the host-sync barrier that blocked FP8
   KV-cache CUDA graphs.
@@ -125,13 +146,21 @@ CUDA graphs brought those steps to 2.10 ms and 2.58 ms.
 
 ### Linear attention, MLA, sparse attention, MoE, and DSpark
 
-- `MLAAttention` caches post-norm `kv_latent`, uses Flash SDPA for prefill,
-  runs batched `torch.bmm` absorbed decode when key lengths match, and
-  gathers only selected keys when `dsa_topk` is active. GLM-MoE-DSA reuses
-  one `q_lora` projection across the indexer and main attention.
+- `MLAAttention` caches post-norm `kv_latent`, uses Flash SDPA for dense
+  prefill, runs `dsa_sparse_prefill_triton` for sparse DSA prefill (GLM-5.2/5.3
+  and Kimi K3.1 Pro) without allocating a dense score matrix, runs batched
+  `torch.bmm` absorbed decode when key lengths match, and gathers only selected
+  keys when `dsa_topk` is active. GLM-MoE-DSA reuses one `q_lora` projection
+  across the indexer and main attention.
 - `MiniMaxM3` enables `use_decode_kernel=True` by default with Split-KV and
-  BF16 tensor-core PV in `msa_paged_decode_triton`, plus FlashInfer on dense
-  layers.
+  BF16 tensor-core PV in `msa_paged_decode_triton`, runs block-sparse prefill
+  through `msa_paged_prefill_triton`, and routes dense layers through FlashInfer.
+- `kda_kernel.py` fuses Kimi Delta Attention (KDA) decode into three Triton
+  kernels (conv3 step, tiled recurrent delta rule for both Kimi Linear and
+  Kimi K3 gates, and gated RMSNorm) and runs chunkwise prefill in Triton.
+  `KimiLinearForCausalLM` adds `decode_step_static` and `KimiStateCache` adds
+  `check_capacity`. Together they let Kimi Linear and Kimi K3 run full decode
+  CUDA graphs.
 - `InklingMoE` packs its routed experts onto `PackedSwigluExperts` and
   removes host syncs from its SConv and attention paths.
 - `gdn_prefill_kernel.py` fuses the Gated DeltaNet chunk recurrence in
@@ -139,19 +168,28 @@ CUDA graphs brought those steps to 2.10 ms and 2.58 ms.
 - `mamba2_decode_kernel.py` fuses Mamba-2 decode into three Triton kernels,
   and `mamba2_prefill_kernel.py` accelerates `ssd_chunked` with Triton decay
   matrices, chunk state scans, and tensor-core matmuls.
-- DeepSeek-V4 chunks HCA attention and Lightning Indexer prefill to avoid
-  quadratic OOMs, replaces top-k tie breaking with O(N) bit-packing, uses
-  batched matmuls in `HyperConnections`, and uses a direct Sinkhorn loop on
-  Triton 3.8.
-- DSpark adds bucketed target verify CUDA graphs with fused tap
-  concatenation, fused drafter RMSNorms, combined K/V projections with
-  `enable_gqa`, and a pre-allocated `DSparkDraftCache`.
+- DeepSeek-V4 chunks HCA attention and Lightning Indexer prefill (chunk size
+  512) to bound memory at long context while keeping T=1k TTFT faster than
+  baseline, replaces top-k tie breaking with O(N) bit-packing, uses batched
+  matmuls in `HyperConnections`, and uses a direct Sinkhorn loop on Triton 3.8.
+- DSpark adds bucketed target verify CUDA graphs with fused tap concatenation
+  and `DSparkDrafterGraph`, which captures every `ctx_len` bucket of the draft
+  step into one shared CUDA graph memory pool. It also fuses drafter RMSNorms,
+  combines K/V projections with `enable_gqa`, and reuses a pre-allocated
+  `DSparkDraftCache`.
 
 ## Verification
 
-- Local CPU suite: 934 unit tests passed (`uv run pytest tests/unit/ -q`).
-- Modal H100 GPU suite: 40 of 40 targeted GPU tests passed across graphs,
-  FlashInfer, TurboQuant, DSpark, INT8, activations, norms, MLA, GDN,
-  Mamba-2, MSA, and DeepSeek-V4.
+- Local CPU suite (`uv run pytest -m "not gpu and not requires_model and not requires_cuda"`):
+  1,285 passed, 183 skipped, 0 failed.
+- Modal H100 full GPU regression suite (`scripts/smoke/modal_gpu_tests.py` on
+  `H100!`): 123 passed, 45 skipped (TPU, Blackwell, and flash-attn tests),
+  0 failed.
+- Modal B200 full GPU regression suite (`scripts/smoke/modal_gpu_tests.py` on
+  `B200`): 94 passed, 73 skipped, 1 failed (`test_qwen_15b_nvfp4_logits_close_to_bf16`,
+  a pre-existing FlashInfer NVFP4 28-layer quantization divergence documented in
+  ADR-013 and `2026-05-02-flashinfer-nvfp4-kv.md`).
+- Modal 12-model end-to-end metrics refresh (`scripts/bench/modal_model_metrics.py`
+  on H100 and B200): recorded in [2026-12-03-model-metrics.md](2026-12-03-model-metrics.md).
 - Static checks: `uv run ruff check src/mini_infer/` and
-  `uv run mypy src/mini_infer/` (172 files) passed with zero errors.
+  `uv run mypy src/mini_infer/` (176 files) pass with zero errors.

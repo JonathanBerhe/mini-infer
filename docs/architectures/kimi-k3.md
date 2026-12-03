@@ -229,13 +229,15 @@ uv run python scripts/kimi_linear/check_kimi_k3_checkpoint.py moonshotai/Kimi-K3
   multi-GPU script.
 - No logits parity for K3.1, because no modeling code exists. The first GPU
   run must compare with vLLM or SGLang output on the same prompts.
-- DSA prefill builds the full score matrix and masks it. For decode,
-  `_KimiMlaAttention` now gathers only the kept keys (1.46 ms on H100 at
-  B=16, 4k context, top-k 512).
-- On Hopper and Blackwell GPUs, MXFP4 experts now stay packed in 4-bit
+- On CUDA, DSA prefill runs `dsa_sparse_prefill_triton` (gathers only the
+  top-k keys with no dense score matrix). For decode, `_KimiMlaAttention`
+  gathers only the kept keys (1.46 ms on H100 at B=16, 4k context, top-k 512).
+- On Hopper and Blackwell GPUs, MXFP4 experts stay packed in 4-bit
   `BlockFp4Weight` form (BF16 activations on Hopper with cosine 1.0, W4A8
   activations on Blackwell with cosine 0.9989). Other devices dequantize to
   BF16 at load.
-- Everything open for Kimi Linear: single rank, no prefix sharing, dense
-  MLA history, no fused KDA kernel. The routed experts run as grouped
-  matmuls in the latent width on Hopper and newer GPUs (ADR-058).
+- Fused Triton KDA decode and chunkwise prefill (`kda_kernel.py`) and decode
+  CUDA graphs now support both Kimi Linear and Kimi K3 (`lower_bound` gate).
+  Single rank, no prefix sharing, and dense MLA history remain open. The
+  routed experts run as grouped matmuls in the latent width on Hopper and
+  newer GPUs (ADR-058).

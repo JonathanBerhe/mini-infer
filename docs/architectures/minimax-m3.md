@@ -232,10 +232,9 @@ than the architecture).
 - The real-428B gate passed (coherent reasoning output, 4-rank TP/EP
   consistency, block-FP8-resident experts on 4x H200, see
   [2026-07-03-minimax-m3-428b-gate.md](../benchmarks/2026-07-03-minimax-m3-428b-gate.md)).
-  The Split-KV Triton decode kernel (`use_decode_kernel=True`) now ships on
-  by default after the 2026-12-02 H100 speedups.
-- A block-sparse prefill kernel (the reference CSR KV-outer path). The
-  materialized torch path is the only sparse prefill today.
+  The Split-KV Triton decode kernel (`use_decode_kernel=True`) ships on by
+  default, and block-sparse prefill runs through `msa_paged_prefill_triton`
+  on CUDA (6.65x faster than dense masked SDPA on H100 at T=2048).
 - The index branch stays O(context) per decode step (full re-score). An
   incremental scoring scheme is the next lever if a long-context profile
   shows it dominating.

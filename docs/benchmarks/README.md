@@ -3,7 +3,8 @@
 Each file in this folder is one dated report: the workload, the hardware, the
 commit, the results and the command that reproduces them. The time to the
 first token and the tokens per second of each supported model are in
-[2026-11-05-model-metrics.md](2026-11-05-model-metrics.md), and the
+[2026-12-03-model-metrics.md](2026-12-03-model-metrics.md) (baseline in
+[2026-11-05-model-metrics.md](2026-11-05-model-metrics.md)), and the
 [README](../../README.md#performance) shows their summary.
 
 ## Optimization results
@@ -30,9 +31,11 @@ Each row links to the report or ADR that measured it.
 | [FP8 KV-cache CUDA graph decode, B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100, B200 | 12.0x faster on H100 (127.54 ms to 10.60 ms) and 12.9x on B200 (99.83 ms to 7.74 ms) |
 | [INT8 W8A16 tiled kernel decode, B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100 | 1.22x faster (8.88 ms to 7.25 ms), faster than bf16 graph (8.92 ms) |
 | [TurboQuant `turbo3` decode, B=1](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100 | 4.23x faster (155.4 ms to 36.72 ms), host syncs down from 362 to 11 |
-| [DSpark target verify CUDA graph, 64 tokens](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-4B with DSpark | H100 | 2.92x faster (766.1 ms to 262.6 ms, 243.7 tok/s), 1.16x faster than target graph |
-| [Absorbed MLA decode and Flash SDPA prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | DeepSeek-V2-Lite | H100 | 16.5x faster prefill (875.28 ms to 53.21 ms) and 8.91x faster B=16 decode (528.41 ms to 59.33 ms) |
-| [Triton GDN chunk-recurrence prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3.8-27B | H100 | 3.45x faster at T=1k (525 ms to 152.3 ms) and 2.58x at T=4k (1,500 ms to 580.4 ms) |
-| [Triton Mamba-2 decode and SSD prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Nemotron-H 30B | H100 | 1.75x faster B=1 decode (9.52 ms to 5.43 ms) and 1.53x faster T=1k prefill (96.5 ms to 63.2 ms) |
-| [Split-KV MSA decode and FlashInfer dense](2026-12-02-nvidia-gpu-kernel-optimizations.md) | MiniMax-M3 2L | H100 | 6.10x faster B=16 decode at 4k context (50.8 ms to 8.33 ms) |
+| [DSpark verify + drafter CUDA graphs, 64 tokens](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-4B with DSpark | H100 | 3.35x faster than baseline (766.1 ms to 228.8 ms, 279.7 tok/s), 1.43x faster than target graph |
+| [Absorbed MLA decode and Flash SDPA prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | DeepSeek-V2-Lite | H100, B200 | 5.7x (H100) and 8.6x (B200) higher 16-request throughput (66 to 377 and 86 to 742 tok/s) |
+| [Triton GDN chunk-recurrence prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3.8-27B | H100, B200 | 3.45x faster T=1k prefill (525 to 152 ms H100), decode 33/50 to 43/71 tok/s |
+| [Triton Mamba-2 decode and SSD prefill](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Nemotron-H 30B | H100, B200 | 1.77x faster decode (66/87 to 117/152 tok/s), 1.35x higher throughput |
+| [Triton KDA decode, prefill, and CUDA graph](2026-12-03-model-metrics.md) | Kimi Linear 48B | B200 | 63.2x faster decode (2.1 to 132.7 tok/s), 26.8x faster TTFT (3,375 to 126 ms), 40.8x throughput |
+| [512-dim Triton paged decode and heterogeneous CUDA graphs](2026-12-03-model-metrics.md) | Gemma 4 31B | B200 | 9.93x higher throughput (67 to 665 tok/s), 2.75x faster decode (28 to 77 tok/s), 2.41x faster TTFT |
+| [Split-KV MSA decode, sparse prefill, FlashInfer dense](2026-12-02-nvidia-gpu-kernel-optimizations.md) | MiniMax-M3 2L | H100 | 6.10x faster B=16 decode (50.8 to 8.33 ms) and 6.65x faster T=2k sparse prefill (7.70 to 1.16 ms) |
 | [Grouped MoE and zero-sync SConv](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Inkling 2L | H100 | 15.4x faster prefill (113.87 ms to 7.39 ms) and 4.04x faster B=1 decode (35.42 ms to 8.78 ms) |

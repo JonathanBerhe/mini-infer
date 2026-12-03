@@ -1,6 +1,6 @@
 # GPU support matrix
 
-Date: 2026-12-02
+Date: 2026-12-03
 
 This page records which model family runs on which datacenter GPU, on which
 path, and the last GPU run that shows it. The four GPUs are the H100 and the
@@ -39,26 +39,27 @@ kernels.
 
 | Family and model | Fast path | H100 | H200 | B200 | B300 |
 |---|---|---|---|---|---|
-| Qwen2 (Qwen2.5-7B), paged | FlashInfer (FA2 pure-decode), shared-pool decode and prefill CUDA graphs (including FP8 KV), fused norm, RoPE table cache, SiLU kernels, 2D tiled int8 W8A16 | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Fast (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Fast (2026-11-05, PR #79, within 1% of the B200) |
-| Llama, Mistral, Qwen3, paged | Same code as Qwen2, plus vectorized TurboQuant `turbo3` Triton kernels | Fast: Llama 3.1 8B, Mistral 7B and Qwen3 8B (bf16, int8, FP8 KV graphs, `turbo3`, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)). Llama 3.1 8B matches transformers on a 10240-token prompt ([report](benchmarks/2026-11-05-llama31-rope-parity.md)) | Runs: Mistral 7B and Qwen3 8B with FlashInfer, no graph (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)). Llama 3.1 8B loads and generates the text of transformers (run before the `llama3` RoPE fix) | Fast: the same three models with both CUDA graphs plus FP8 KV graphs (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked |
-| Mixtral, paged MoE | As Qwen2, plus grouped bf16 expert matmuls (sm_90+) | Partial (one layer, 2026-10-21). 8x7B in bf16 (93 GB) does not fit one H100 | Unchecked | Fast (8x7B, both CUDA graphs, 2026-11-05, [metrics](benchmarks/2026-11-05-model-metrics.md)) | Unchecked |
-| Gemma 3, paged | FlashInfer with multi-window sliding-window CUDA graphs, fused `GemmaRMSNorm` and `GeGLU` | Fast (1B, decode CUDA graph, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Fast (1B, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)). The 4B, 12B and 27B checkpoints do not load | Fast (1B, 2026-11-05, [metrics](benchmarks/2026-11-05-model-metrics.md)) | Unchecked |
-| Gemma 4 31B, paged | Per-layer FlashInfer on sliding layers (`head_dim <= 256`), CUDA SDPA on global layers (`head_dim = 512`), fused `RMSNorm` | No: out of memory in bf16 (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked |
-| DeepSeek-V2, paged MLA | Post-norm `kv_latent` cache, absorbed MLA decode, Flash SDPA prefill, grouped bf16 experts | Fast (Lite, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Fast (Lite, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Fast (Lite, 2026-11-05, [metrics](benchmarks/2026-11-05-model-metrics.md)) | Unchecked |
-| DeepSeek-V4-Flash, own cache, 2 GPUs | FP4 experts (W4A8 on sm_100, Gluon or Triton FP4), direct HC Sinkhorn kernel, chunked HCA and Indexer prefill, bit-packed top-k, fused partial RoPE and norm, decode CUDA graph | Partial (kernels and chunked prefill, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Fast (2x B200, 2026-11-05, [metrics](benchmarks/2026-11-05-model-metrics.md)) | Unchecked |
-| GLM-5.2 and GLM-5.3, paged MLA with DSA | Absorbed sparse DSA decode, Flash SDPA prefill, shared `q_lora` latent, grouped FP8 experts (Gluon or Triton) | Partial (2 layers FP8, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Partial (one layer, 2026-10-21) | Partial (tiny config equal to transformers 5.14, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) |
+| Qwen2 (Qwen2.5-7B), paged | FlashInfer (FA2 pure-decode), shared-pool decode and prefill CUDA graphs (including FP8 KV), fused norm, RoPE table cache, SiLU kernels, 2D tiled int8 W8A16 | Fast (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Fast (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Fast (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Fast (2026-11-05, PR #79, within 1% of the B200) |
+| Llama, Mistral, Qwen3, paged | Same code as Qwen2, plus vectorized TurboQuant `turbo3` Triton kernels | Fast: Llama 3.1 8B, Mistral 7B and Qwen3 8B (bf16, int8, FP8 KV graphs, `turbo3`, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)). Llama 3.1 8B matches transformers on a 10240-token prompt ([report](benchmarks/2026-11-05-llama31-rope-parity.md)) | Runs: Mistral 7B and Qwen3 8B with FlashInfer, no graph (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)). Llama 3.1 8B loads and generates the text of transformers (run before the `llama3` RoPE fix) | Fast: the same three models with both CUDA graphs plus FP8 KV graphs (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| Mixtral, paged MoE | As Qwen2, plus grouped bf16 expert matmuls (sm_90+) | Partial (one layer, 2026-10-21). 8x7B in bf16 (93 GB) does not fit one H100 | Unchecked | Fast (8x7B, both CUDA graphs, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| Gemma 3, paged | FlashInfer with multi-window sliding-window CUDA graphs, fused `GemmaRMSNorm` and `GeGLU` | Fast (1B, both CUDA graphs, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Fast (1B, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)). The 4B, 12B and 27B checkpoints do not load | Fast (1B, both CUDA graphs, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| Gemma 4 31B, paged | Per-layer FlashInfer on sliding layers (`head_dim <= 256`), Split-KV Triton 512-dim decode (`wide_head_attention`), CUDA SDPA eager prefill, heterogeneous-KV decode and prefill CUDA graphs, fused `RMSNorm` | No: out of memory in bf16 (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked | Fast (both CUDA graphs, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| DeepSeek-V2, paged MLA | Post-norm `kv_latent` cache, absorbed MLA decode, Flash SDPA prefill, grouped bf16 experts | Fast (Lite, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Fast (Lite, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Fast (Lite, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| DeepSeek-V4-Flash, own cache, 2 GPUs | FP4 experts (W4A8 on sm_100, Gluon or Triton FP4), direct HC Sinkhorn kernel, chunked HCA and Indexer prefill (chunk 512), bit-packed top-k, fused partial RoPE and norm, decode CUDA graph | Partial (kernels and chunked prefill, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Fast (2x B200, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| GLM-5.2 and GLM-5.3, paged MLA with DSA | Absorbed sparse DSA decode, fused Triton sparse DSA prefill, shared `q_lora` latent, grouped FP8 experts (Gluon or Triton) | Partial (2 layers FP8 and sparse prefill, 2026-12-03, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Partial (one layer, 2026-10-21) | Partial (tiny config equal to transformers 5.14, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) |
 | Inkling, paged | Torch attention (required), grouped bf16 experts (`PackedSwigluExperts`), fused norms, zero-sync SConv | Partial (2 layers, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Partial (tiny weights, 2026-10-19) | Unchecked |
-| Kimi Linear and Kimi K3, own cache | Grouped bf16 and packed MXFP4 experts (`BlockFp4Weight`), native bf16 absorbed MLA and sparse K3.1 DSA decode. KDA in PyTorch, no CUDA graph | Partial (K3 MXFP4 and K3.1 DSA kernels, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)). 48B in bf16 (98 GB) does not fit one H100 | Unchecked | Runs (48B eager, 2026-11-05, [metrics](benchmarks/2026-11-05-model-metrics.md)). K3 W4A8 experts verified on 2026-12-02 ([report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked |
-| MiniMax-M3 428B, paged, 4 GPUs | FlashInfer on dense layers, default-on Split-KV Triton MSA decode with BF16 tensor-core PV, grouped FP8 experts, fused `swigluoai` | Partial (2 layers and Split-KV MSA kernel, 2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)). Four 80 GB GPUs are too small for 428B | Fast, old stack (4x H200, 2026-07-03, [report](benchmarks/2026-07-03-minimax-m3-428b-gate.md)) | Partial (MSA decode kernel only, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Unchecked |
-| Nemotron-H 30B-A3B, own cache | Grouped bf16 experts, 3-kernel Triton Mamba-2 decode, Triton SSD prefill, decode CUDA graph, FlashInfer attention ([ADR-059](decisions/ADR-059-state-cache-flashinfer-attention.md)) | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Fast (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Fast (2026-11-05, [metrics](benchmarks/2026-11-05-model-metrics.md)) | Unchecked |
-| Qwen3.8 27B, own cache | Fused Triton GDN chunk-recurrence prefill, tiled GDN decode (`BLOCK_V=32`), decode CUDA graph, FlashInfer attention with persistent staging ([ADR-059](decisions/ADR-059-state-cache-flashinfer-attention.md)) | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Fast (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) |
-| DSpark drafter on Qwen3-4B | Bucketed target verify CUDA graphs with fused tap concat, fused drafter norms, `enable_gqa`, pre-allocated draft cache | Fast (2026-12-02, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Unchecked | Unchecked |
+| Kimi Linear and Kimi K3, own cache | Fused Triton KDA decode and chunkwise prefill, decode CUDA graph, Flash SDPA MLA prefill, native bf16 absorbed MLA, sparse K3.1 DSA decode and Triton prefill, grouped bf16 and packed MXFP4 experts (`BlockFp4Weight`) | Partial (KDA, K3 MXFP4, and K3.1 DSA kernels, 2026-12-03, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)). 48B in bf16 (98 GB) does not fit one H100 | Unchecked | Fast (48B with Triton KDA and decode graph, 2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)). K3 W4A8 experts verified on 2026-12-02 ([report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked |
+| MiniMax-M3 428B, paged, 4 GPUs | FlashInfer on dense layers, default-on Split-KV Triton MSA decode with BF16 tensor-core PV, Triton block-sparse MSA prefill, grouped FP8 experts, fused `swigluoai` | Partial (2 layers, Split-KV decode, and sparse prefill kernel, 2026-12-03, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)). Four 80 GB GPUs are too small for 428B | Fast, old stack (4x H200, 2026-07-03, [report](benchmarks/2026-07-03-minimax-m3-428b-gate.md)) | Partial (MSA decode kernel only, 2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Unchecked |
+| Nemotron-H 30B-A3B, own cache | Grouped bf16 experts, 3-kernel Triton Mamba-2 decode, Triton SSD prefill, decode CUDA graph, FlashInfer attention ([ADR-059](decisions/ADR-059-state-cache-flashinfer-attention.md)) | Fast (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Fast (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) | Fast (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked |
+| Qwen3.8 27B, own cache | Fused Triton GDN chunk-recurrence prefill, tiled GDN decode (`BLOCK_V=32`), decode CUDA graph, FlashInfer attention with persistent staging ([ADR-059](decisions/ADR-059-state-cache-flashinfer-attention.md)) | Fast (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Unchecked | Fast (2026-12-03, [metrics](benchmarks/2026-12-03-model-metrics.md)) | Fast (2026-11-05, [gate](benchmarks/2026-11-05-gpu-support-gate.md)) |
+| DSpark drafter on Qwen3-4B | Bucketed target verify CUDA graphs and bucketed `DSparkDrafterGraph` (shared memory pool), fused tap concat, fused drafter norms, `enable_gqa`, reusable pre-allocated draft cache | Fast (2026-12-03, [report](benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md)) | Unchecked | Unchecked | Unchecked |
 
 Notes on the matrix:
 
-- On 2026-11-05 the H100 ran the GPU unit tests on the main stack: 116
-  passed and 1 failed. The failure (an fp32 Nemotron-H graph test) is fixed.
-  The Nemotron-H run on the H200 passed that test with the fix.
+- On 2026-12-03, `scripts/smoke/modal_gpu_tests.py` passed 123 of 123 active
+  GPU tests on `H100!` (45 skipped). On `B200`, 94 passed and 1 failed
+  (`test_qwen_15b_nvfp4_logits_close_to_bf16`, a pre-existing FlashInfer NVFP4
+  28-layer quantization divergence documented in ADR-013).
 - The H200 ran the Qwen2.5-7B bench, six paged models and Nemotron-H on
   2026-11-05.
 - The B300 ran 25 of 26 GPU test files on the main stack on 2026-11-05
@@ -69,11 +70,11 @@ Notes on the matrix:
   fallback.
 - The GLM tiny-config smokes of 2026-06-29 compared against transformers
   5.6.2, whose DSA indexer RoPE is not the one of the current port.
-- The paged CUDA graphs need the FlashInfer backend and homogeneous KV
-  shapes. Hybrid sliding-window models such as Gemma 3 now capture decode
-  CUDA graphs through per-window FlashInfer workspaces. Models with
-  heterogeneous KV shapes (Gemma 4) or custom torch attention (MLA, Inkling)
-  still decode eagerly.
+- The paged CUDA graphs use FlashInfer per `(window, num_kv_heads, head_dim)`
+  combination, plus `wide_head_attention` for `head_dim > 256` layers. Hybrid
+  sliding-window models (Gemma 3) and heterogeneous-KV models (Gemma 4) now
+  capture both decode and prefill CUDA graphs. Models with custom torch
+  attention (MLA, Inkling) still decode eagerly.
 
 ## Images after this change
 
@@ -131,7 +132,6 @@ These fallbacks are still silent:
   `modal_llama_tp_smoke.py`, `modal_bench_paged.py` and
   `modal_concurrent_bench.py` request the default backend on an image without
   flash-attn or FlashInfer. They test correctness on the torch path.
-- Kimi Linear and Kimi K3 have no GPU kernel for KDA and no CUDA graph.
 - The Llama port applies the `llama3` RoPE scaling of Llama 3.1, 3.2 and
   3.3. On an H100 it brings the top-1 agreement with transformers on a
   10240-token prompt from 87% to 98%

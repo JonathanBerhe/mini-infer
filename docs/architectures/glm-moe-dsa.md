@@ -465,10 +465,12 @@ meta device. The tests are in `tests/unit/models/glm/`. Run them with
 
 - The real 753B checkpoint never ran. It needs a multi-GPU node such as
   8xH200. No GLM-5.3 weights ran on a GPU either.
-- DSA prefill still masks the dense score matrix. For decode, absorbed MLA
-  now gathers only the selected keys from `dsa_topk` and reuses one `q_lora`
-  projection across the indexer and main attention. On one H100, 2-layer
-  FP8 GLM-5.3 decode at B=16 drops from 57.67 ms to 15.41 ms (3.74x).
+- On CUDA, DSA prefill runs `dsa_sparse_prefill_triton`, which gathers only
+  the selected `dsa_topk` keys with O(T * k) memory instead of allocating a
+  dense score matrix. For decode, absorbed MLA gathers only the selected keys
+  from `dsa_topk` and reuses one `q_lora` projection across the indexer and
+  main attention. On one H100, 2-layer FP8 GLM-5.3 decode at B=16 drops from
+  57.67 ms to 15.41 ms (3.74x).
 - `index_k` is stored in the cache dtype (bf16 on a GPU). The CPU tests run
   in fp32 and are exact.
 - The model's RoPE tables have no YaRN. A configuration with

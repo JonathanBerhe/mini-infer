@@ -39,8 +39,9 @@ from a Llama baseline*:
    `load_state_dict`.
 9. Per-layer attention dispatch. Sliding layers (`head_dim=256`) run on
    FlashInfer when available. Global layers (`head_dim=512`) exceed
-   flash-attn 2 and FlashInfer limits, so those layers run on CUDA SDPA
-   through `packed_attention_torch`.
+   flash-attn 2 and FlashInfer limits, so they run on `wide_head_attention.py`
+   (Split-KV Triton) for decode and CUDA graph steps, and on CUDA SDPA for
+   eager prefill.
 
 ## The map
 
@@ -263,10 +264,14 @@ unused keys) while still loading the same checkpoint.
 FlashInfer. Sliding layers use `head_dim=256`, which FlashInfer supports.
 
 Instead of forcing `"torch"` across every layer, mini-infer dispatches per
-layer. Sliding layers call FlashInfer on CUDA, and global layers call CUDA
-SDPA through `packed_attention_torch`. On one B200, this speeds up Gemma 4
-31B decode at B=16 from 411.5 ms to 60.77 ms (6.77x) and T=1k prefill from
-153.9 ms to 55.70 ms (2.76x). See
+layer. Sliding layers call FlashInfer on CUDA. Global layers call
+`wide_head_attention.py` (Split-KV Triton CSR-paged decode) for decode and
+CUDA graph steps, and CUDA SDPA through `packed_attention_torch` for eager
+prefill. `PagedDecodeGraph` captures both decode and prefill CUDA graphs
+across these heterogeneous KV shapes. On one B200, Gemma 4 31B reaches
+117.7 ms TTFT (2.41x), 77.1 tok/s decode (2.75x), and 665 tok/s throughput at
+16 requests (9.93x). See
+[2026-12-03-model-metrics.md](../benchmarks/2026-12-03-model-metrics.md) and
 [2026-12-02-nvidia-gpu-kernel-optimizations.md](../benchmarks/2026-12-02-nvidia-gpu-kernel-optimizations.md).
 
 ## Decoder layer assembly
