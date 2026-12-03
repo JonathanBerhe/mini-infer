@@ -731,44 +731,44 @@ class _KimiMlaAttention(nn.Module):
         kv_new = torch.cat([self.kv_a_layernorm(latent_new), k_rot_new], dim=-1)
         index_new = self.indexer.keys(x) if self.indexer is not None else None
         index_hist = index_new
-
-        if static_decode and layer_state is not None and seq_len == 1:
-            rows = torch.arange(batch, device=x.device)
-            layer_state.kv[rows, row_starts] = kv_new[:, 0].to(layer_state.kv.dtype)
-            kv_hist = layer_state.kv.to(x.dtype)
-            total_k = kv_hist.shape[1]
-            key_positions = torch.arange(total_k, device=x.device)
-            valid = key_positions.view(1, 1, total_k) <= row_starts.view(batch, 1, 1)
-            attn = self._attend_absorbed(queries, kv_hist, valid)
-            attn = attn.reshape(batch, seq_len, -1)
-            if self.use_output_gate:
-                attn = attn * torch.sigmoid(self.g_proj(x))
-            out_static: torch.Tensor = self.o_proj(attn)
-            return out_static
-
-        # The one host read of the layer: the end of the longest row.
-        end = int(row_starts.max()) + seq_len
-        if layer_state is None:
-            if end != seq_len:
-                raise ValueError("stateless MLA forward requires row_starts == 0")
-            kv_hist = kv_new
-        else:
+        # On static single-token decode (CUDA graph or TPU compile), attend over
+        # the full fixed buffer capacity so there is no host sync or dynamic slice.
+        if layer_state is not None and seq_len == 1 and static_decode:
             capacity = layer_state.kv.shape[1]
-            if end > capacity:
-                raise ValueError(
-                    f"MLA state buffer overflow: writing {seq_len} tokens at "
-                    f"position {end - seq_len} exceeds capacity {capacity}"
-                )
-            kv_hist = _append_rows(layer_state.kv, kv_new, row_starts, end).to(x.dtype)
+            kv_hist = _append_rows(layer_state.kv, kv_new, row_starts, capacity).to(x.dtype)
             if index_new is not None:
                 if layer_state.index_k is None:
                     raise ValueError(
                         "a DSA layer needs a state cache with indexer keys "
                         "(build it with build_kimi_state_cache_specs)"
                     )
-                index_hist = _append_rows(layer_state.index_k, index_new, row_starts, end).to(
+                index_hist = _append_rows(layer_state.index_k, index_new, row_starts, capacity).to(
                     x.dtype
                 )
+        else:
+            # The one host read of the layer: the end of the longest row.
+            end = int(row_starts.max()) + seq_len
+            if layer_state is None:
+                if end != seq_len:
+                    raise ValueError("stateless MLA forward requires row_starts == 0")
+                kv_hist = kv_new
+            else:
+                capacity = layer_state.kv.shape[1]
+                if end > capacity:
+                    raise ValueError(
+                        f"MLA state buffer overflow: writing {seq_len} tokens at "
+                        f"position {end - seq_len} exceeds capacity {capacity}"
+                    )
+                kv_hist = _append_rows(layer_state.kv, kv_new, row_starts, end).to(x.dtype)
+                if index_new is not None:
+                    if layer_state.index_k is None:
+                        raise ValueError(
+                            "a DSA layer needs a state cache with indexer keys "
+                            "(build it with build_kimi_state_cache_specs)"
+                        )
+                    index_hist = _append_rows(layer_state.index_k, index_new, row_starts, end).to(
+                        x.dtype
+                    )
 
         # (batch, q, k) causal mask against each row's own length.
         total_k = kv_hist.shape[1]
@@ -1318,8 +1318,11 @@ class KimiLinearForCausalLM(BaseCausalLM):
 
     def can_capture_decode(self, device: torch.device | str) -> bool:
         """True when all KDA, MLA, and MoE layers run host-sync-free on `device`."""
+        from mini_infer.device import is_tpu_device
         from mini_infer.models.blocks.kda_kernel import _is_power_of_two, supports_kda_kernel
 
+        if is_tpu_device(device):
+            return True
         if self.cfg.uses_dsa:
             return False
         if not (
@@ -1506,7 +1509,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         positions: torch.Tensor,
         state_cache: KimiStateCache,
     ) -> torch.Tensor:
-        """Host-sync-free decode step captured by `DecodeCudaGraph`."""
+        """Static-shape ragged decode step with zero host syncs for CUDA graphs and TPU compile."""
         return self._run(input_id, state_cache, positions, static_decode=True)
 
     def _check_cache(self, state_cache: KimiStateCache) -> None:

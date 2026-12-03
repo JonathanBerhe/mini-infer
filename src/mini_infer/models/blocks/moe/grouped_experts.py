@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import torch
 from torch.nn import functional
 
-from mini_infer.device import is_hopper_or_newer_device
+from mini_infer.device import is_hopper_or_newer_device, is_tpu_device
 from mini_infer.models.blocks.moe.fp4_grouped_kernel import block_fp4_grouped_mm, quantize_e4m3_rows
 from mini_infer.models.blocks.moe.fp8_grouped_kernel import block_fp8_grouped_mm
 
@@ -39,15 +39,17 @@ _DISABLED_FOR_BENCH = False
 def supports_grouped_experts(device: torch.device | str, dtype: torch.dtype | None = None) -> bool:
     """Whether the MoE blocks route their experts through `grouped_expert_mlp`.
 
-    `functional.grouped_mm` runs CUTLASS grouped GEMMs on Hopper and
-    Blackwell, for bf16 inputs only. Older GPUs, the CPU and other dtypes get
-    a per-group fallback inside PyTorch that is no faster than the blocks' own
-    loop, so they keep the loop. In torch 2.14 that fallback copies the group
-    offsets to the host, so a CUDA graph cannot capture it. `dtype` is the
-    activation dtype of plain expert weights. Leave it out for block-FP8 and
-    FP4 weights, whose kernels are not `functional.grouped_mm`.
+    On TPU, plain stacked weights take a static-shape XLA path with zero dynamic
+    token counts or host syncs so `torch.compile(backend="tpu")` captures MoE
+    layers cleanly. On CUDA, `functional.grouped_mm` runs CUTLASS grouped GEMMs
+    on Hopper and Blackwell for bf16 inputs only. Older GPUs, CPU, and other
+    CUDA dtypes keep the per-expert loop.
     """
-    if _DISABLED_FOR_BENCH or not hasattr(functional, "grouped_mm"):
+    if _DISABLED_FOR_BENCH:
+        return False
+    if is_tpu_device(device):
+        return True
+    if not hasattr(functional, "grouped_mm"):
         return False
     if dtype is not None and dtype != torch.bfloat16:
         return False
@@ -139,6 +141,66 @@ def _grouped_matmul(
     return functional.grouped_mm(rows, weight.transpose(-2, -1), offs=offs)
 
 
+def _tpu_static_expert_mlp(
+    x: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
+    activation: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    num_experts: int,
+    expert_start: int = 0,
+    accumulate_dtype: torch.dtype | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Static-shape routed expert MLP for XLA/TPU with zero dynamic shapes or host syncs.
+
+    Chooses between two static-shape formulations based on compile-time sizes:
+    - When `tokens * top_k <= num_local` (small decode batches or high expert
+      count): gather only the active experts so HBM reads scale with active
+      pairs rather than every local expert.
+    - When `tokens * top_k > num_local` (larger batches or small expert count):
+      run batched einsums so each local expert weight matrix is read once, then
+      combine through the static `(tokens, num_local)` routing matrix.
+    """
+    tokens, top_k = topk_indices.shape
+    num_local = gate_up.shape[0]
+    result_dtype = out_dtype or x.dtype
+    if tokens == 0:
+        return x.new_zeros(0, down.shape[1], dtype=result_dtype)
+    acc_dtype = accumulate_dtype or x.dtype
+
+    local_ids = topk_indices - expert_start if expert_start else topk_indices
+    partial = num_local != num_experts
+    if partial:
+        on_rank = (local_ids >= 0) & (local_ids < num_local)
+        safe_ids = local_ids.clamp(0, num_local - 1)
+        eff_weights = torch.where(on_rank, topk_weights, torch.zeros_like(topk_weights))
+    else:
+        safe_ids = local_ids
+        eff_weights = topk_weights
+
+    if tokens * top_k <= num_local:
+        flat_ids = safe_ids.reshape(-1)
+        x_rep = x[:, None, :].expand(tokens, top_k, x.shape[-1]).reshape(-1, x.shape[-1])
+        w_gu = gate_up.index_select(0, flat_ids)
+        gu_out = torch.bmm(x_rep[:, None, :], w_gu.transpose(-2, -1)).squeeze(1)
+        hidden = activation(gu_out)
+        w_down = down.index_select(0, flat_ids)
+        out_pairs = torch.bmm(hidden[:, None, :], w_down.transpose(-2, -1)).squeeze(1)
+        weighted = out_pairs.to(acc_dtype) * eff_weights.reshape(-1).to(acc_dtype)[:, None]
+        return weighted.view(tokens, top_k, -1).sum(dim=1).to(result_dtype)
+
+    gu_all = torch.einsum("ti,egi->etg", x, gate_up)
+    hidden_all = activation(gu_all.reshape(-1, gu_all.shape[-1])).reshape(num_local, tokens, -1)
+    out_all = torch.einsum("eti,eoi->eto", hidden_all, down)
+    one_hot = functional.one_hot(safe_ids.to(torch.long), num_classes=num_local).to(acc_dtype)
+    routing = (one_hot * eff_weights.to(acc_dtype)[:, :, None]).sum(dim=1)
+    out = torch.einsum("te,eto->to", routing, out_all.to(acc_dtype))
+    return out.to(result_dtype)
+
+
 def grouped_expert_mlp(
     x: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -163,6 +225,23 @@ def grouped_expert_mlp(
     runs in `accumulate_dtype` (default `x.dtype`). The result has
     `out_dtype` (default `x.dtype`).
     """
+    if (
+        is_tpu_device(x.device)
+        and isinstance(gate_up, torch.Tensor)
+        and isinstance(down, torch.Tensor)
+    ):
+        return _tpu_static_expert_mlp(
+            x,
+            topk_indices,
+            topk_weights,
+            gate_up,
+            down,
+            activation,
+            num_experts=num_experts,
+            expert_start=expert_start,
+            accumulate_dtype=accumulate_dtype,
+            out_dtype=out_dtype,
+        )
     tokens, top_k = topk_indices.shape
     num_local = gate_up.shape[0]
     result_dtype = out_dtype or x.dtype

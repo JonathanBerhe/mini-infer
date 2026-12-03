@@ -255,10 +255,19 @@ class MLAAttention(nn.Module):
             q_pe, k_rope_rotated = apply_rotary_pos_emb(q_pe, k_rope_for_rope, cos, sin)
         # k_rope_rotated: (1, 1, total_q, qk_rope_head_dim) — still shared across heads
 
-        # --- Append post-norm kv_latent and rotated k_rope to cache ---
-        # Storing post-norm kv_latent runs kv_a_layernorm once per token at write time.
-        kv_latent_normed = self.kv_a_layernorm(kv_latent)
-        kv_latent_packed = kv_latent_normed.view(total_q, 1, self.kv_lora_rank).contiguous()
+        # --- Append kv_latent and rotated k_rope to cache ---
+        # On non-TPU devices, store post-norm kv_latent so kv_a_layernorm runs
+        # once per token at write time. On TPU, Pallas absorbed MLA fuses
+        # kv_a_layernorm inside its decode kernel, so store raw kv_latent.
+        from mini_infer.backends.tpu.torchtpu_ops import (
+            supports_torchtpu_pallas_ops,
+            tpu_pallas_mla_decode_forward,
+        )
+        from mini_infer.device import is_tpu_device
+
+        cache_post_norm = not is_tpu_device(hidden_states.device)
+        kv_latent_to_store = self.kv_a_layernorm(kv_latent) if cache_post_norm else kv_latent
+        kv_latent_packed = kv_latent_to_store.view(total_q, 1, self.kv_lora_rank).contiguous()
         k_rope_packed = (
             k_rope_rotated.transpose(1, 2).reshape(total_q, 1, self.qk_rope_head_dim).contiguous()
         )
@@ -267,10 +276,60 @@ class MLAAttention(nn.Module):
         )
         past_key_values.append_stream_packed(k_rope_packed, cu_seqlens_q, self.layer_idx, "k_rope")
 
+        # --- TorchTPU absorbed Pallas MLA decode fast path ---
+        # Avoids materializing and decompressing the full KV history on decode.
+        if (
+            dsa_topk is None
+            and self.indexer is None
+            and not cache_post_norm
+            and past_key_values._pool.kv_layout == "heads_first"
+            and supports_torchtpu_pallas_ops(hidden_states.device)
+        ):
+            static_step = past_key_values.static_step
+            is_static_decode = (
+                static_step is not None
+                and static_step.block_tables is not None
+                and static_step.seq_lens is not None
+                and static_step.rows == static_step.slots
+            )
+            is_eager_decode = False
+            if not is_static_decode:
+                cu_q_list = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
+                is_eager_decode = len(cu_q_list) > 1 and all(
+                    cu_q_list[i + 1] - cu_q_list[i] == 1 for i in range(len(cu_q_list) - 1)
+                )
+            if is_static_decode or is_eager_decode:
+                q_nope_packed = q_nope.transpose(1, 2).reshape(
+                    total_q, self.num_heads_local, self.qk_nope_head_dim
+                )
+                q_pe_packed = q_pe.transpose(1, 2).reshape(
+                    total_q, self.num_heads_local, self.qk_rope_head_dim
+                )
+                attn_out = tpu_pallas_mla_decode_forward(
+                    q_nope_packed,
+                    q_pe_packed,
+                    self.kv_b_proj.weight,
+                    self.kv_a_layernorm.weight,
+                    past_key_values,
+                    self.layer_idx,
+                    num_heads_local=self.num_heads_local,
+                    qk_nope_head_dim=self.qk_nope_head_dim,
+                    v_head_dim=self.v_head_dim,
+                    softmax_scale=self._softmax_scale,
+                    rms_norm_eps=self.kv_a_layernorm.variance_epsilon,
+                )
+                attn_out = attn_out.reshape(
+                    1, total_q, self.num_heads_local * self.v_head_dim
+                ).contiguous()
+                out_mla: torch.Tensor = self.o_proj(attn_out)
+                return out_mla
+
         # --- Read full history per stream ---
         kv_latent_full, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(
             self.layer_idx, "kv_latent"
         )
+        if not cache_post_norm:
+            kv_latent_full = self.kv_a_layernorm(kv_latent_full)
         k_rope_full, _, _ = past_key_values.materialize_packed_stream(self.layer_idx, "k_rope")
         cu_q = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
         cu_k = past_key_values.cu_seqlens_k_list()

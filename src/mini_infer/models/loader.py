@@ -24,6 +24,8 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+from mini_infer.device import is_tpu_device
+
 
 def load_safetensors_state_dict(
     name_or_path: str,
@@ -46,47 +48,27 @@ def load_safetensors_state_dict(
     """
     local_dir = _resolve_local_dir(name_or_path)
     target_device = torch.device(device)
-    # `safetensors.load_file(device=...)` accepts `cuda` / `cpu` strings and
-    # `cuda:0` etc.; pass through the canonical form.
-    safetensors_device = (
-        f"{target_device.type}:{target_device.index}"
-        if target_device.index is not None
-        else target_device.type
-    )
+    # `safetensors.load_file(device=...)` does not recognize PrivateUse1
+    # devices such as `"tpu"`. Load onto CPU first and move per tensor so
+    # peak host RAM stays bounded by one shard.
+    load_via_cpu = is_tpu_device(target_device)
+    if load_via_cpu:
+        safetensors_device = "cpu"
+    else:
+        safetensors_device = (
+            f"{target_device.type}:{target_device.index}"
+            if target_device.index is not None
+            else target_device.type
+        )
 
-    # Block-quantized dtypes (FP8 e4m3 / e8m0, packed FP4) must NOT be cast
-    # to BF16 here — their values only make sense after a per-block dequant
-    # that multiplies by the matching scale tensor. Casting prematurely
-    # would (a) destroy the per-block scale relationship and (b) blow up
-    # storage 2x-4x (FP8/FP4 are 0.5-1 byte/elem, BF16 is 2 bytes).
-    #
-    # int8 / uint8 are preserved for the same reason: V4-Flash's safetensors
-    # store packed NVFP4 expert weights as raw int8 bytes (the format's
-    # `float4_e2m1fn_x2` type isn't carried in safetensors metadata, so two
-    # FP4 nibbles arrive packed into one int8 at shape `(out, in // 2)`).
-    # The downstream dequant detects them by this int8 dtype; casting to
-    # BF16 here both defeats that detection AND leaves the tensor at its
-    # packed half-width shape, so the un-dequantized `(out, in // 2)` weight
-    # loads silently and only blows up at the first forward matmul.
     quantized_dtypes = _quantized_dtypes()
 
     def _maybe_cast(t: torch.Tensor) -> torch.Tensor:
-        # Skip quantized dtypes (they need a pre-block dequant to be
-        # meaningful; the caller's dequant handles them).
-        if t.dtype in quantized_dtypes:
-            return t
-        # Preserve native FP32 sources. The DeepSeek-V4 Hyper-Connections
-        # parameters (`hc_*_fn`, `hc_*_base`, `hc_*_scale`) are stored as
-        # FP32 in the published safetensors and the V4 reference declares
-        # them under `with set_dtype(torch.float32)`; the Sinkhorn math
-        # inside `HyperConnections.hc_pre` casts the hidden state up to
-        # FP32 and then multiplies against the param. Downcasting the
-        # source to BF16 here would (a) silently lose precision and
-        # (b) cause a `mat1 != mat2 dtype` error in the eventual
-        # `F.linear(fp32_state, bf16_fn)`.
-        if t.dtype == torch.float32:
-            return t
-        return t.to(dtype=dtype) if t.dtype != dtype else t
+        if t.dtype not in quantized_dtypes and t.dtype != torch.float32 and t.dtype != dtype:
+            t = t.to(dtype=dtype)
+        if load_via_cpu:
+            t = t.to(device=target_device)
+        return t
 
     state_dict: dict[str, torch.Tensor] = {}
     for shard_dict in _iter_shard_dicts(local_dir, safetensors_device, _maybe_cast):
@@ -118,17 +100,23 @@ def iter_safetensors_shards(
     """
     local_dir = _resolve_local_dir(name_or_path)
     target_device = torch.device(device)
-    safetensors_device = (
-        f"{target_device.type}:{target_device.index}"
-        if target_device.index is not None
-        else target_device.type
-    )
+    load_via_cpu = is_tpu_device(target_device)
+    if load_via_cpu:
+        safetensors_device = "cpu"
+    else:
+        safetensors_device = (
+            f"{target_device.type}:{target_device.index}"
+            if target_device.index is not None
+            else target_device.type
+        )
     quantized_dtypes = _quantized_dtypes()
 
     def _maybe_cast(t: torch.Tensor) -> torch.Tensor:
-        if t.dtype in quantized_dtypes or t.dtype == torch.float32:
-            return t
-        return t.to(dtype=dtype) if t.dtype != dtype else t
+        if t.dtype not in quantized_dtypes and t.dtype != torch.float32 and t.dtype != dtype:
+            t = t.to(dtype=dtype)
+        if load_via_cpu:
+            t = t.to(device=target_device)
+        return t
 
     if max_bytes is None:
         yield from _iter_shard_dicts(local_dir, safetensors_device, _maybe_cast)

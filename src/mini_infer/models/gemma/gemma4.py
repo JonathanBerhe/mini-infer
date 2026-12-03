@@ -278,6 +278,14 @@ class Gemma4ForCausalLM(BaseCausalLM):
         # `packed_attention_forward` instead of forcing `"torch"` model-wide.
         return None
 
+    def required_attention_backend_for(self, device: torch.device | str) -> str | None:
+        from mini_infer.device import is_tpu_device
+
+        # Pallas paged attention handles head_dim=512 and sliding windows natively on TPU.
+        if is_tpu_device(device):
+            return None
+        return self.required_attention_backend()
+
     @staticmethod
     def load_weights(model: BaseCausalLM, hf_state_dict: dict[str, torch.Tensor]) -> None:
         if not isinstance(model, Gemma4ForCausalLM):

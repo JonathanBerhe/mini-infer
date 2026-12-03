@@ -12,7 +12,7 @@ first token and the tokens per second of each supported model are in
 These results measure one optimization each, against the path without it.
 Each row links to the report or ADR that measured it.
 
-| Workload | Model | GPU | Result |
+| Workload | Model | Hardware | Result |
 |---|---|---|---|
 | [Serving, 32 requests](2026-11-05-b300-paged-decode.md) | Qwen2.5-7B | B200, B300 | About 4,500 tokens per second |
 | [Serving, 8 requests](../decisions/ADR-053-paged-prefill-cuda-graph.md) | Qwen2.5-7B | H100 | 1,251 tokens per second, 3x the eager path. 1,833 with int8 weights |
@@ -26,6 +26,10 @@ Each row links to the report or ADR that measured it.
 | [Decode step, 32k-token request](2026-11-06-state-cache-flashinfer.md) | Qwen3.8-27B | B200 | 3.1x faster with FlashInfer: 46.8 ms to 15.2 ms |
 | [Decode step, 2k request in a 64k buffer](2026-11-06-state-cache-flashinfer.md) | Qwen3.8-27B | B200 | 5.3x faster with FlashInfer: 79.0 ms to 14.9 ms |
 | [Decode step, 32k-token request](2026-11-06-state-cache-flashinfer.md) | Nemotron-H 30B | B200 | 1.5x faster with FlashInfer: 11.6 ms to 7.7 ms |
+| [TorchTPU static decode, 32 requests](2026-11-29-torchtpu-v5e-v6e.md) | Qwen2.5-0.5B | 1x TPU v5e | 7,338.7 tokens per second, 99.1% duty cycle (1,668x over eager) |
+| [TorchTPU long-context decode, 32 requests](2026-11-29-torchtpu-v5e-v6e.md) | Qwen2.5-0.5B | 1x TPU v6e | 6.35x faster at 1,024 context (2,351.2 tok/s) and 5.52x at 2,048 context with `block_size=128` |
+| [TorchTPU TP=4 SPMD decode, 32 requests](2026-11-29-torchtpu-v5e-v6e.md) | Qwen2.5-7B | 4x TPU v5e / 4x TPU v6e | 4,620.0 tok/s on v5e-4 (`99.4%` duty); 5,928.2 tok/s short, 4,423.5 at 1k, 3,017.9 at 2k on v6e-4 |
+| [TorchTPU sliding-window decode, 32 requests](2026-12-02-torchtpu-model-coverage.md) | Gemma 3 1B | 1x TPU v5e | 6,966.4 tok/s (`4.59 ms/step`, 56.5x over eager at batch 1); all 8 architectures pass parity (`cos >= 0.999986`) |
 | [Sliding-window CUDA graph decode, B=1 and B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Gemma 3 1B | H100 | 15.3x faster at B=1 (32.12 ms to 2.10 ms) and 14.3x at B=16 (36.93 ms to 2.58 ms) |
 | [Per-layer FlashInfer + SDPA, B=16 decode](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Gemma 4 31B | B200 | 6.77x faster decode (411.5 ms to 60.77 ms) and 2.76x faster prefill (153.9 ms to 55.70 ms) |
 | [FP8 KV-cache CUDA graph decode, B=16](2026-12-02-nvidia-gpu-kernel-optimizations.md) | Qwen3-8B | H100, B200 | 12.0x faster on H100 (127.54 ms to 10.60 ms) and 12.9x on B200 (99.83 ms to 7.74 ms) |

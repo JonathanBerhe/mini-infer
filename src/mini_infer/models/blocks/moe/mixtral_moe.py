@@ -40,12 +40,13 @@ a follow-up.
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
 from torch.nn import functional
 
+from mini_infer.device import is_tpu_device
 from mini_infer.distributed.comm import all_reduce_sum
 from mini_infer.distributed.linear import _split_size
 from mini_infer.models.blocks.activations import GateUpActivation, swiglu
@@ -133,8 +134,10 @@ class PackedSwigluExperts:
                 expert.w2.weight.data = self.down[idx]
         self._inter = inter
         self._combine = first._activation
-        self._first_ptr = first.w1.weight.data_ptr()
-        self._last_ptr = members[-1].w2.weight.data_ptr()
+        self._first_weight = first.w1.weight
+        self._last_weight = members[-1].w2.weight
+        self._first_ptr = 0 if is_tpu_device(weight.device) else first.w1.weight.data_ptr()
+        self._last_ptr = 0 if is_tpu_device(weight.device) else members[-1].w2.weight.data_ptr()
 
     @staticmethod
     def current(pack: PackedSwigluExperts | None, experts: nn.ModuleList) -> PackedSwigluExperts:
@@ -147,6 +150,8 @@ class PackedSwigluExperts:
         """Whether the experts' parameters still live in this pack's stacks."""
         first = cast(MixtralExpert, experts[0])
         last = cast(MixtralExpert, experts[-1])
+        if is_tpu_device(first.w1.weight.device) or torch.compiler.is_compiling():
+            return first.w1.weight is self._first_weight and last.w2.weight is self._last_weight
         return (
             first.w1.weight.data_ptr() == self._first_ptr
             and last.w2.weight.data_ptr() == self._last_ptr
@@ -180,6 +185,27 @@ class PackedSwigluExperts:
             accumulate_dtype=accumulate_dtype,
             out_dtype=out_dtype,
         )
+
+
+def prepare_tpu_moe_packs(model: Any) -> None:
+    """Eagerly pack plain `MixtralExpert` MoE modules before `torch.compile(backend="tpu")`.
+
+    Packing copies expert weights into stacked tensors and rebinds parameter
+    storage, which must happen outside `torch.compile` tracing.
+    """
+    modules_fn = getattr(model, "modules", None)
+    if not callable(modules_fn):
+        return
+    for mod in modules_fn():
+        experts = getattr(mod, "experts", None)
+        if not isinstance(experts, nn.ModuleList) or len(experts) == 0:
+            continue
+        if not isinstance(experts[0], MixtralExpert):
+            continue
+        if hasattr(mod, "_expert_pack"):
+            pack = mod._expert_pack
+            bf16_pack = pack if isinstance(pack, PackedSwigluExperts) else None
+            mod._expert_pack = PackedSwigluExperts.current(bf16_pack, experts)
 
 
 class MoEFFN(nn.Module):

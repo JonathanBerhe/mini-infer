@@ -33,6 +33,8 @@ from contextlib import contextmanager
 import torch
 import torch.distributed as dist
 
+from mini_infer.device import tpu_is_available
+
 # When True, `get_world_size()` / `get_rank()` report (1, 0) regardless of the
 # active process group. This is for ranks that participate in a multi-rank PG
 # for some OTHER purpose than tensor parallelism, and need their model built +
@@ -114,7 +116,12 @@ def init_distributed(
         return
 
     if backend == "auto":
-        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if torch.cuda.is_available():
+            backend = "nccl"
+        elif tpu_is_available():
+            backend = "tpu_dist"
+        else:
+            backend = "gloo"
 
     # `torch.distributed` reads these from the environment. We set them here
     # so callers don't have to remember the magic variable names.

@@ -100,6 +100,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float,
+        window: int | None = None,
         interpret: bool,
     ) -> Array:
         """Launch the paged decode attention over canonical shapes.
@@ -117,6 +118,9 @@ if _JAX_AVAILABLE:
         every KV block exactly (page_size, head_dim) == the array's last two
         dims, legal for any page size; JAX's production paged kernel makes the
         same choice. q gains a singleton axis for the same reason.
+
+        When `window` is a positive int, each query at position `length - 1`
+        attends only to keys in `[max(0, length - window), length)`.
         """
         num_seqs, num_heads, head_dim = q.shape
         num_kv_heads, _num_pages, page_size, _ = k_pages.shape
@@ -125,11 +129,11 @@ if _JAX_AVAILABLE:
         # kv head. q_per_kv == 1 is plain multi-head attention.
         q_per_kv = num_heads // num_kv_heads
 
-        # Grid outer -> inner: (sequence, head, page). The page axis is INNER so
-        # successive sequential grid steps are successive online-softmax
-        # iterations over one (sequence, head); scratch is reset on the first
-        # page and finalised on the last.
-        grid = (num_seqs, num_heads, max_pages)
+        # Grid outer -> inner: (sequence, kv_head, page). Grouping the q_per_kv
+        # query heads that share one KV head cuts grid steps and HBM KV reads by
+        # q_per_kv. The page axis stays INNER so successive sequential steps fold
+        # online softmax in VMEM scratch for one (sequence, kv_head) group.
+        grid = (num_seqs, num_kv_heads, max_pages)
 
         def kernel(
             block_tables_ref: Any,
@@ -154,64 +158,93 @@ if _JAX_AVAILABLE:
                 acc_scratch[...] = jnp.zeros_like(acc_scratch)
 
             length = lengths_ref[seq_index]  # scalar context length for this seq
-            # Blocks carry singleton sequence/head axes; reshape to 2D tiles so
-            # the recurrence reads cleanly.
-            q_vec = q_ref[...].reshape(1, head_dim)  # (1, head_dim)
-            k = k_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
-            v = v_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
-
-            scores = jax.lax.dot_general(
-                q_vec,
-                k,
-                (((1,), (1,)), ((), ())),  # contract head_dim
-                preferred_element_type=jnp.float32,
-            )
-            scores = scores * scale  # (1, page_size)
-
-            # Ragged mask: absolute key positions for this page, valid < length.
-            positions = page_index * page_size + jax.lax.broadcasted_iota(
-                jnp.int32, (1, page_size), 1
-            )
-            scores = jnp.where(positions < length, scores, _MASK_NEG)
-
-            # Online-softmax fold (single query row). Same recurrence as M1.
-            m_prev = m_scratch[...]  # (1, 1)
-            l_prev = l_scratch[...]  # (1, 1)
-            acc_prev = acc_scratch[...]  # (1, head_dim)
-
-            m_cur = jnp.max(scores, axis=-1, keepdims=True)  # (1, 1)
-            m_new = jnp.maximum(m_prev, m_cur)
-            p = jnp.exp(scores - m_new)  # (1, page_size)
-            correction = jnp.exp(m_prev - m_new)  # (1, 1)
-            l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
-            acc_new = correction * acc_prev + jax.lax.dot_general(
-                p,
-                v,
-                (((1,), (0,)), ((), ())),  # contract page_size
-                preferred_element_type=jnp.float32,
+            page_start = page_index * page_size
+            min_k = jnp.maximum(length - window, 0) if window is not None else 0
+            page_active = (
+                (page_start + page_size > min_k) & (page_start < length)
+                if window is not None
+                else (page_start < length)
             )
 
-            m_scratch[...] = m_new
-            l_scratch[...] = l_new
-            acc_scratch[...] = acc_new
+            # Skip pages outside the active window or beyond context length.
+            @pl.when(page_active)  # type: ignore[untyped-decorator]
+            def _compute() -> None:
+                q_mat = q_ref[...].reshape(q_per_kv, head_dim)  # (q_per_kv, head_dim)
+                k = k_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
+                v = v_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
+
+                scores = jax.lax.dot_general(
+                    q_mat,
+                    k,
+                    (((1,), (1,)), ((), ())),  # contract head_dim
+                    preferred_element_type=jnp.float32,
+                )
+                scores = scores * scale  # (q_per_kv, page_size)
+
+                # Ragged + optional sliding-window mask for this page.
+                positions = page_start + jax.lax.broadcasted_iota(
+                    jnp.int32, (q_per_kv, page_size), 1
+                )
+                valid = (
+                    (positions >= min_k) & (positions < length)
+                    if window is not None
+                    else (positions < length)
+                )
+                scores = jnp.where(valid, scores, _MASK_NEG)
+
+                # Online-softmax fold for all q_per_kv heads in this KV group.
+                m_prev = m_scratch[...]  # (q_per_kv, 1)
+                l_prev = l_scratch[...]  # (q_per_kv, 1)
+                acc_prev = acc_scratch[...]  # (q_per_kv, head_dim)
+
+                m_cur = jnp.max(scores, axis=-1, keepdims=True)  # (q_per_kv, 1)
+                m_new = jnp.maximum(m_prev, m_cur)
+                p = jnp.exp(scores - m_new)  # (q_per_kv, page_size)
+                if window is not None:
+                    p = jnp.where(valid, p, 0.0)
+                correction = jnp.exp(m_prev - m_new)  # (q_per_kv, 1)
+                l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
+                acc_new = correction * acc_prev + jax.lax.dot_general(
+                    p.astype(v.dtype),
+                    v,
+                    (((1,), (0,)), ((), ())),  # contract page_size
+                    preferred_element_type=jnp.float32,
+                )
+
+                m_scratch[...] = m_new
+                l_scratch[...] = l_new
+                acc_scratch[...] = acc_new
 
             @pl.when(page_index == num_page_steps - 1)  # type: ignore[untyped-decorator]
             def _finalize() -> None:
+                l_final = l_scratch[...]
+                # Sequences with length == 0 accumulate nothing; divide by 1 so
+                # inactive batch slots finalize to zeros instead of NaN.
+                safe_l = jnp.where(l_final > 0.0, l_final, 1.0)
                 out_ref[...] = (
-                    (acc_scratch[...] / l_scratch[...]).reshape(out_ref.shape).astype(out_ref.dtype)
+                    (acc_scratch[...] / safe_l).reshape(out_ref.shape).astype(out_ref.dtype)
                 )
 
-        # index_maps receive the grid indices followed by the scalar-prefetch
-        # arrays (block table, lengths). The KV specs read block_tables to fetch
-        # the physical page for this (sequence, page): this is the paged gather.
-        # q carries a singleton third axis so its block's last two dims equal
-        # the array's (the TPU tiling rule above).
-        q_spec = pl.BlockSpec((1, 1, 1, head_dim), lambda s, h, p, bt, ln: (s, h, 0, 0))
-        out_spec = pl.BlockSpec((1, 1, 1, head_dim), lambda s, h, p, bt, ln: (s, h, 0, 0))
+        # Clamp out-of-window and trailing page indices to active page bounds so
+        # Mosaic sees identical coordinates and skips redundant HBM DMA loads.
+        def _kv_index_map(s: Any, kv_h: Any, p: Any, bt: Any, ln: Any) -> tuple[Any, Any, int, int]:
+            last_page = jnp.maximum(ln[s] - 1, 0) // page_size
+            if window is not None:
+                first_page = jnp.maximum(ln[s] - window, 0) // page_size
+                safe_p = jnp.clip(p, first_page, last_page)
+            else:
+                safe_p = jnp.minimum(p, last_page)
+            return (kv_h, bt[s, safe_p], 0, 0)
+
+        q_spec = pl.BlockSpec(
+            (1, 1, q_per_kv, head_dim), lambda s, kv_h, p, bt, ln: (s, kv_h, 0, 0)
+        )
+        out_spec = pl.BlockSpec(
+            (1, 1, q_per_kv, head_dim), lambda s, kv_h, p, bt, ln: (s, kv_h, 0, 0)
+        )
         kv_block = (1, 1, page_size, head_dim)
-        # The kv head for query head h is h // q_per_kv (grouped-query mapping).
-        k_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln: (h // q_per_kv, bt[s, p], 0, 0))
-        v_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln: (h // q_per_kv, bt[s, p], 0, 0))
+        k_spec = pl.BlockSpec(kv_block, _kv_index_map)
+        v_spec = pl.BlockSpec(kv_block, _kv_index_map)
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,  # block_tables, lengths
@@ -219,20 +252,23 @@ if _JAX_AVAILABLE:
             in_specs=[q_spec, k_spec, v_spec],
             out_specs=out_spec,
             scratch_shapes=[
-                pltpu.VMEM((1, 1), jnp.float32),
-                pltpu.VMEM((1, 1), jnp.float32),
-                pltpu.VMEM((1, head_dim), jnp.float32),
+                pltpu.VMEM((q_per_kv, 1), jnp.float32),
+                pltpu.VMEM((q_per_kv, 1), jnp.float32),
+                pltpu.VMEM((q_per_kv, head_dim), jnp.float32),
             ],
         )
 
-        q4 = q[:, :, None, :]  # singleton axis so the block equals the array's last two dims
+        q4 = q.reshape(num_seqs, num_kv_heads, q_per_kv, head_dim)
         result: Array = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
             out_shape=jax.ShapeDtypeStruct(q4.shape, q.dtype),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel", "arbitrary"),
+            ),
             interpret=interpret,
         )(block_tables, lengths, q4, k_pages, v_pages)
-        return result[:, :, 0, :]
+        return result.reshape(num_seqs, num_heads, head_dim)
 
     def pallas_paged_attention(
         q: Array,
@@ -242,6 +278,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Array:
         """Paged, ragged decode attention via a Pallas TPU kernel.
@@ -308,6 +345,9 @@ if _JAX_AVAILABLE:
         if k_pages.shape[3] != head_dim:
             raise ValueError(f"head_dim mismatch: q has {head_dim}, k_pages has {k_pages.shape[3]}")
 
+        if window is not None and window <= 0:
+            raise ValueError(f"window must be a positive int when set; got {window}")
+
         effective_scale = scale if scale is not None else 1.0 / (head_dim**0.5)
         # Scalar-prefetch inputs must be integer and live in SMEM; normalise dtype.
         block_tables = block_tables.astype(jnp.int32)
@@ -320,8 +360,21 @@ if _JAX_AVAILABLE:
             block_tables,
             lengths,
             scale=effective_scale,
+            window=window,
             interpret=interpret,
         )
+
+    def _choose_prefill_q_block(q_len: int, q_per_kv: int) -> int:
+        """Choose a power-of-two query tile size that fits VMEM and preserves causal skipping."""
+        max_bq = 1
+        while max_bq * 2 <= 128 and max_bq * 2 * q_per_kv <= 512:
+            max_bq *= 2
+        if q_len >= max_bq:
+            return max_bq
+        bq = 1
+        while bq < q_len:
+            bq *= 2
+        return bq
 
     def _paged_prefill_launch(
         q: Array,
@@ -331,20 +384,29 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float,
+        window: int | None = None,
         interpret: bool,
     ) -> Array:
         """Launch paged prefill / multi-query attention.
 
-        Like the decode launch but each sequence has q_len query tokens
-        (q shape (num_seqs, q_len, num_heads, head_dim)), placed at the last
-        q_len absolute positions of the context, attending causally.
+        Each sequence has `q_len` query tokens of shape
+        `(num_seqs, q_len, num_heads, head_dim)`. They sit at the last `q_len`
+        positions of the context and attend causally. Query heads that share a
+        KV head run in one tile, and long prompts split across power-of-two
+        query blocks so VMEM stays bounded and upper-triangle pages skip work.
         """
         num_seqs, q_len, num_heads, head_dim = q.shape
         num_kv_heads, _num_pages, page_size, _ = k_pages.shape
         max_pages = block_tables.shape[1]
         q_per_kv = num_heads // num_kv_heads
 
-        grid = (num_seqs, num_heads, max_pages)
+        bq = _choose_prefill_q_block(q_len, q_per_kv)
+        num_q_blocks = (q_len + bq - 1) // bq
+        padded_q_len = num_q_blocks * bq
+        q_rows = q_per_kv * bq
+        bq_mask = bq - 1
+
+        grid = (num_seqs, num_kv_heads, num_q_blocks, max_pages)
 
         def kernel(
             block_tables_ref: Any,
@@ -359,8 +421,9 @@ if _JAX_AVAILABLE:
         ) -> None:
             del block_tables_ref  # used only by the index_maps
             seq_index = pl.program_id(0)
-            page_index = pl.program_id(2)
-            num_page_steps = pl.num_programs(2)
+            q_block_index = pl.program_id(2)
+            page_index = pl.program_id(3)
+            num_page_steps = pl.num_programs(3)
 
             @pl.when(page_index == 0)  # type: ignore[untyped-decorator]
             def _init() -> None:
@@ -369,63 +432,99 @@ if _JAX_AVAILABLE:
                 acc_scratch[...] = jnp.zeros_like(acc_scratch)
 
             length = lengths_ref[seq_index]
-            q_mat = q_ref[...].reshape(q_len, head_dim)  # (q_len, head_dim)
-            k = k_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
-            v = v_ref[...].reshape(page_size, head_dim)  # (page_size, head_dim)
-
-            scores = jax.lax.dot_general(
-                q_mat,
-                k,
-                (((1,), (1,)), ((), ())),  # contract head_dim
-                preferred_element_type=jnp.float32,
-            )
-            scores = scores * scale  # (q_len, page_size)
-
-            # Causal-by-absolute-position mask. Query row t sits at absolute
-            # position (length - q_len + t) and may attend to key j only if
-            # j <= that position. This subsumes the ragged length mask (keys past
-            # the context sit beyond every query) and reduces to the decode mask
-            # when q_len == 1.
-            q_pos = (length - q_len) + jax.lax.broadcasted_iota(jnp.int32, (q_len, page_size), 0)
-            k_pos = page_index * page_size + jax.lax.broadcasted_iota(
-                jnp.int32, (q_len, page_size), 1
-            )
-            scores = jnp.where(k_pos <= q_pos, scores, _MASK_NEG)
-
-            m_prev = m_scratch[...]  # (q_len, 1)
-            l_prev = l_scratch[...]  # (q_len, 1)
-            acc_prev = acc_scratch[...]  # (q_len, head_dim)
-
-            m_cur = jnp.max(scores, axis=-1, keepdims=True)
-            m_new = jnp.maximum(m_prev, m_cur)
-            p = jnp.exp(scores - m_new)
-            correction = jnp.exp(m_prev - m_new)
-            l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
-            acc_new = correction * acc_prev + jax.lax.dot_general(
-                p,
-                v,
-                (((1,), (0,)), ((), ())),  # contract page_size
-                preferred_element_type=jnp.float32,
+            page_start = page_index * page_size
+            q_block_start = q_block_index * bq
+            last_q_idx = jnp.minimum(q_block_start + bq, q_len) - 1
+            max_q_pos = (length - q_len) + last_q_idx
+            min_q_pos = (length - q_len) + q_block_start
+            min_k = jnp.maximum(min_q_pos - window + 1, 0) if window is not None else 0
+            page_active = (
+                (page_start + page_size > min_k) & (page_start <= max_q_pos) & (page_start < length)
+                if window is not None
+                else ((page_start <= max_q_pos) & (page_start < length))
             )
 
-            m_scratch[...] = m_new
-            l_scratch[...] = l_new
-            acc_scratch[...] = acc_new
+            # Skip pages outside the sliding window, after every query in this
+            # block, or after the active context length.
+            @pl.when(page_active)  # type: ignore[untyped-decorator]
+            def _compute() -> None:
+                q_mat = q_ref[...].reshape(q_rows, head_dim)
+                k = k_ref[...].reshape(page_size, head_dim)
+                v = v_ref[...].reshape(page_size, head_dim)
+
+                scores = jax.lax.dot_general(
+                    q_mat,
+                    k,
+                    (((1,), (1,)), ((), ())),  # contract head_dim
+                    preferred_element_type=jnp.float32,
+                )
+                scores = scores * scale  # (q_rows, page_size)
+
+                # Rows are laid out as (q_per_kv, bq) with power-of-two bq, so
+                # bitwise AND recovers the intra-block query offset with no div.
+                row_ids = jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 0)
+                q_idx = q_block_start + (row_ids & bq_mask)
+                q_pos = (length - q_len) + q_idx
+                k_pos = page_start + jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 1)
+                valid = (k_pos <= q_pos) & (q_idx < q_len)
+                if window is not None:
+                    valid = valid & (k_pos > q_pos - window)
+                scores = jnp.where(valid, scores, _MASK_NEG)
+
+                m_prev = m_scratch[...]  # (q_rows, 1)
+                l_prev = l_scratch[...]  # (q_rows, 1)
+                acc_prev = acc_scratch[...]  # (q_rows, head_dim)
+
+                m_cur = jnp.max(scores, axis=-1, keepdims=True)
+                m_new = jnp.maximum(m_prev, m_cur)
+                p = jnp.exp(scores - m_new)
+                p = jnp.where(valid, p, 0.0)
+                correction = jnp.exp(m_prev - m_new)
+                l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
+                acc_new = correction * acc_prev + jax.lax.dot_general(
+                    p.astype(v.dtype),
+                    v,
+                    (((1,), (0,)), ((), ())),  # contract page_size
+                    preferred_element_type=jnp.float32,
+                )
+
+                m_scratch[...] = m_new
+                l_scratch[...] = l_new
+                acc_scratch[...] = acc_new
 
             @pl.when(page_index == num_page_steps - 1)  # type: ignore[untyped-decorator]
             def _finalize() -> None:
+                l_final = l_scratch[...]
+                safe_l = jnp.where(l_final > 0.0, l_final, 1.0)
                 out_ref[...] = (
-                    (acc_scratch[...] / l_scratch[...]).reshape(out_ref.shape).astype(out_ref.dtype)
+                    (acc_scratch[...] / safe_l).reshape(out_ref.shape).astype(out_ref.dtype)
                 )
 
-        # q is carried transposed as (num_seqs, num_heads, q_len, head_dim) so the
-        # block's last two dims (q_len, head_dim) equal the array's; the pools are
-        # heads-first for the same TPU tiling rule (see the decode launch).
-        q_spec = pl.BlockSpec((1, 1, q_len, head_dim), lambda s, h, p, bt, ln: (s, h, 0, 0))
-        out_spec = pl.BlockSpec((1, 1, q_len, head_dim), lambda s, h, p, bt, ln: (s, h, 0, 0))
+        # Clamp KV page coordinates to the last page visible to this query block
+        # so Mosaic skips HBM DMA on upper-triangle and trailing padded pages.
+        def _kv_index_map(
+            s: Any, kv_h: Any, qb: Any, p: Any, bt: Any, ln: Any
+        ) -> tuple[Any, Any, int, int]:
+            last_q_idx = jnp.minimum((qb + 1) * bq, q_len) - 1
+            max_q_pos = (ln[s] - q_len) + last_q_idx
+            last_page = jnp.maximum(jnp.minimum(max_q_pos, ln[s] - 1), 0) // page_size
+            if window is not None:
+                min_q_pos = (ln[s] - q_len) + qb * bq
+                first_page = jnp.maximum(min_q_pos - window + 1, 0) // page_size
+                safe_p = jnp.clip(p, first_page, last_page)
+            else:
+                safe_p = jnp.minimum(p, last_page)
+            return (kv_h, bt[s, safe_p], 0, 0)
+
+        q_spec = pl.BlockSpec(
+            (1, 1, 1, q_rows, head_dim), lambda s, kv_h, qb, p, bt, ln: (s, kv_h, qb, 0, 0)
+        )
+        out_spec = pl.BlockSpec(
+            (1, 1, 1, q_rows, head_dim), lambda s, kv_h, qb, p, bt, ln: (s, kv_h, qb, 0, 0)
+        )
         kv_block = (1, 1, page_size, head_dim)
-        k_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln: (h // q_per_kv, bt[s, p], 0, 0))
-        v_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln: (h // q_per_kv, bt[s, p], 0, 0))
+        k_spec = pl.BlockSpec(kv_block, _kv_index_map)
+        v_spec = pl.BlockSpec(kv_block, _kv_index_map)
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
@@ -433,20 +532,37 @@ if _JAX_AVAILABLE:
             in_specs=[q_spec, k_spec, v_spec],
             out_specs=out_spec,
             scratch_shapes=[
-                pltpu.VMEM((q_len, 1), jnp.float32),
-                pltpu.VMEM((q_len, 1), jnp.float32),
-                pltpu.VMEM((q_len, head_dim), jnp.float32),
+                pltpu.VMEM((q_rows, 1), jnp.float32),
+                pltpu.VMEM((q_rows, 1), jnp.float32),
+                pltpu.VMEM((q_rows, head_dim), jnp.float32),
             ],
         )
 
-        qt = jnp.swapaxes(q, 1, 2)  # (num_seqs, num_heads, q_len, head_dim)
+        q_pad = (
+            jnp.pad(q, ((0, 0), (0, padded_q_len - q_len), (0, 0), (0, 0)))
+            if padded_q_len > q_len
+            else q
+        )
+        q5 = (
+            q_pad.reshape(num_seqs, num_q_blocks, bq, num_kv_heads, q_per_kv, head_dim)
+            .transpose(0, 3, 1, 4, 2, 5)
+            .reshape(num_seqs, num_kv_heads, num_q_blocks, q_rows, head_dim)
+        )
         result: Array = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
-            out_shape=jax.ShapeDtypeStruct(qt.shape, q.dtype),
+            out_shape=jax.ShapeDtypeStruct(q5.shape, q.dtype),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel", "parallel", "arbitrary"),
+            ),
             interpret=interpret,
-        )(block_tables, lengths, qt, k_pages, v_pages)
-        return jnp.swapaxes(result, 1, 2)
+        )(block_tables, lengths, q5, k_pages, v_pages)
+        out = (
+            result.reshape(num_seqs, num_kv_heads, num_q_blocks, q_per_kv, bq, head_dim)
+            .transpose(0, 2, 4, 1, 3, 5)
+            .reshape(num_seqs, padded_q_len, num_heads, head_dim)
+        )
+        return out[:, :q_len, :, :] if padded_q_len > q_len else out
 
     def pallas_paged_prefill_attention(
         q: Array,
@@ -456,6 +572,7 @@ if _JAX_AVAILABLE:
         lengths: Array,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Array:
         """Paged prefill / multi-query attention via a Pallas TPU kernel.
@@ -521,6 +638,9 @@ if _JAX_AVAILABLE:
         if k_pages.shape[3] != head_dim:
             raise ValueError(f"head_dim mismatch: q has {head_dim}, k_pages has {k_pages.shape[3]}")
 
+        if window is not None and window <= 0:
+            raise ValueError(f"window must be a positive int when set; got {window}")
+
         effective_scale = scale if scale is not None else 1.0 / (head_dim**0.5)
         block_tables = block_tables.astype(jnp.int32)
         lengths = lengths.astype(jnp.int32)
@@ -532,6 +652,7 @@ if _JAX_AVAILABLE:
             block_tables,
             lengths,
             scale=effective_scale,
+            window=window,
             interpret=interpret,
         )
 
@@ -544,22 +665,29 @@ if _JAX_AVAILABLE:
         q_lens: Array,
         *,
         scale: float,
+        window: int | None = None,
         interpret: bool,
     ) -> Array:
         """Launch paged attention over a mixed prefill/decode batch.
 
-        Like the prefill launch, but the number of real query tokens is a
-        PER-SEQUENCE runtime value (q_lens, scalar-prefetched next to the block
-        table): row t of sequence s is real only if t < q_lens[s]. Real rows sit
-        at the last q_lens[s] absolute positions of the context and attend
-        causally; padding rows have no visible keys and finalize to exact zeros.
+        Each sequence has a runtime count of real query rows in `q_lens`. Row `t`
+        of sequence `s` is real when `t < q_lens[s]`, occupies position
+        `lengths[s] - q_lens[s] + t`, and attends causally. Padding rows finalize
+        to exact zeros. Query heads share KV loads by KV head, and long query
+        axes split into power-of-two tiles that skip inactive blocks and pages.
         """
         num_seqs, max_q_len, num_heads, head_dim = q.shape
         num_kv_heads, _num_pages, page_size, _ = k_pages.shape
         max_pages = block_tables.shape[1]
         q_per_kv = num_heads // num_kv_heads
 
-        grid = (num_seqs, num_heads, max_pages)
+        bq = _choose_prefill_q_block(max_q_len, q_per_kv)
+        num_q_blocks = (max_q_len + bq - 1) // bq
+        padded_q_len = num_q_blocks * bq
+        q_rows = q_per_kv * bq
+        bq_mask = bq - 1
+
+        grid = (num_seqs, num_kv_heads, num_q_blocks, max_pages)
 
         def kernel(
             block_tables_ref: Any,
@@ -575,8 +703,9 @@ if _JAX_AVAILABLE:
         ) -> None:
             del block_tables_ref  # used only by the index_maps
             seq_index = pl.program_id(0)
-            page_index = pl.program_id(2)
-            num_page_steps = pl.num_programs(2)
+            q_block_index = pl.program_id(2)
+            page_index = pl.program_id(3)
+            num_page_steps = pl.num_programs(3)
 
             @pl.when(page_index == 0)  # type: ignore[untyped-decorator]
             def _init() -> None:
@@ -585,75 +714,107 @@ if _JAX_AVAILABLE:
                 acc_scratch[...] = jnp.zeros_like(acc_scratch)
 
             length = lengths_ref[seq_index]
-            q_len_s = q_lens_ref[seq_index]  # real query rows for this sequence
-            q_mat = q_ref[...].reshape(max_q_len, head_dim)
-            k = k_ref[...].reshape(page_size, head_dim)
-            v = v_ref[...].reshape(page_size, head_dim)
-
-            scores = jax.lax.dot_general(
-                q_mat,
-                k,
-                (((1,), (1,)), ((), ())),  # contract head_dim
-                preferred_element_type=jnp.float32,
-            )
-            scores = scores * scale  # (max_q_len, page_size)
-
-            # The prefill kernel's causal-by-absolute-position mask, with q_len
-            # now a per-sequence runtime scalar, plus a row-validity term:
-            # padding rows (t >= q_lens[s]) see no keys at all.
-            row_ids = jax.lax.broadcasted_iota(jnp.int32, (max_q_len, page_size), 0)
-            q_pos = (length - q_len_s) + row_ids
-            k_pos = page_index * page_size + jax.lax.broadcasted_iota(
-                jnp.int32, (max_q_len, page_size), 1
-            )
-            valid = (k_pos <= q_pos) & (row_ids < q_len_s)
-            scores = jnp.where(valid, scores, _MASK_NEG)
-
-            m_prev = m_scratch[...]  # (max_q_len, 1)
-            l_prev = l_scratch[...]  # (max_q_len, 1)
-            acc_prev = acc_scratch[...]  # (max_q_len, head_dim)
-
-            m_cur = jnp.max(scores, axis=-1, keepdims=True)
-            m_new = jnp.maximum(m_prev, m_cur)
-            p = jnp.exp(scores - m_new)
-            # A fully-masked row keeps its running max at the sentinel, so
-            # exp(score - max) is exp(0) == 1 at every masked position; without
-            # this zeroing, padding rows would silently average the gathered
-            # (meaningless) values instead of staying empty.
-            p = jnp.where(valid, p, 0.0)
-            correction = jnp.exp(m_prev - m_new)
-            l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
-            acc_new = correction * acc_prev + jax.lax.dot_general(
-                p,
-                v,
-                (((1,), (0,)), ((), ())),  # contract page_size
-                preferred_element_type=jnp.float32,
+            q_len_s = q_lens_ref[seq_index]
+            page_start = page_index * page_size
+            q_block_start = q_block_index * bq
+            last_q_idx = jnp.minimum(q_block_start + bq, q_len_s) - 1
+            max_q_pos = (length - q_len_s) + last_q_idx
+            min_q_pos = (length - q_len_s) + q_block_start
+            min_k = jnp.maximum(min_q_pos - window + 1, 0) if window is not None else 0
+            page_active = (
+                (q_block_start < q_len_s)
+                & (page_start + page_size > min_k)
+                & (page_start <= max_q_pos)
+                & (page_start < length)
+                if window is not None
+                else ((q_block_start < q_len_s) & (page_start <= max_q_pos) & (page_start < length))
             )
 
-            m_scratch[...] = m_new
-            l_scratch[...] = l_new
-            acc_scratch[...] = acc_new
+            @pl.when(page_active)  # type: ignore[untyped-decorator]
+            def _compute() -> None:
+                q_mat = q_ref[...].reshape(q_rows, head_dim)
+                k = k_ref[...].reshape(page_size, head_dim)
+                v = v_ref[...].reshape(page_size, head_dim)
+
+                scores = jax.lax.dot_general(
+                    q_mat,
+                    k,
+                    (((1,), (1,)), ((), ())),  # contract head_dim
+                    preferred_element_type=jnp.float32,
+                )
+                scores = scores * scale  # (q_rows, page_size)
+
+                row_ids = jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 0)
+                q_idx = q_block_start + (row_ids & bq_mask)
+                q_pos = (length - q_len_s) + q_idx
+                k_pos = page_start + jax.lax.broadcasted_iota(jnp.int32, (q_rows, page_size), 1)
+                valid = (k_pos <= q_pos) & (q_idx < q_len_s)
+                if window is not None:
+                    valid = valid & (k_pos > q_pos - window)
+                scores = jnp.where(valid, scores, _MASK_NEG)
+
+                m_prev = m_scratch[...]  # (q_rows, 1)
+                l_prev = l_scratch[...]  # (q_rows, 1)
+                acc_prev = acc_scratch[...]  # (q_rows, head_dim)
+
+                m_cur = jnp.max(scores, axis=-1, keepdims=True)
+                m_new = jnp.maximum(m_prev, m_cur)
+                p = jnp.exp(scores - m_new)
+                p = jnp.where(valid, p, 0.0)
+                correction = jnp.exp(m_prev - m_new)
+                l_new = correction * l_prev + jnp.sum(p, axis=-1, keepdims=True)
+                acc_new = correction * acc_prev + jax.lax.dot_general(
+                    p.astype(v.dtype),
+                    v,
+                    (((1,), (0,)), ((), ())),  # contract page_size
+                    preferred_element_type=jnp.float32,
+                )
+
+                m_scratch[...] = m_new
+                l_scratch[...] = l_new
+                acc_scratch[...] = acc_new
 
             @pl.when(page_index == num_page_steps - 1)  # type: ignore[untyped-decorator]
             def _finalize() -> None:
                 l_final = l_scratch[...]
-                # Padding rows accumulated nothing (l == 0); divide those by 1
-                # so they finalize to exact zeros instead of 0/0.
                 safe_l = jnp.where(l_final > 0.0, l_final, 1.0)
                 out_ref[...] = (
                     (acc_scratch[...] / safe_l).reshape(out_ref.shape).astype(out_ref.dtype)
                 )
 
-        # Same layouts as the prefill launch (q carried transposed, pools
-        # heads-first, for the TPU tiling rule); the index_maps gain the q_lens
-        # prefetch argument.
-        q_spec = pl.BlockSpec((1, 1, max_q_len, head_dim), lambda s, h, p, bt, ln, ql: (s, h, 0, 0))
+        def _kv_index_map(
+            s: Any, kv_h: Any, qb: Any, p: Any, bt: Any, ln: Any, ql: Any
+        ) -> tuple[Any, Any, int, int]:
+            q_len_s = ql[s]
+            active_block = qb * bq < q_len_s
+            last_q_idx = jnp.minimum((qb + 1) * bq, q_len_s) - 1
+            max_q_pos = (ln[s] - q_len_s) + last_q_idx
+            last_page = jnp.where(
+                active_block,
+                jnp.maximum(jnp.minimum(max_q_pos, ln[s] - 1), 0) // page_size,
+                0,
+            )
+            if window is not None:
+                min_q_pos = (ln[s] - q_len_s) + qb * bq
+                first_page = jnp.where(
+                    active_block,
+                    jnp.maximum(min_q_pos - window + 1, 0) // page_size,
+                    0,
+                )
+                safe_p = jnp.clip(p, first_page, last_page)
+            else:
+                safe_p = jnp.minimum(p, last_page)
+            return (kv_h, bt[s, safe_p], 0, 0)
+
+        q_spec = pl.BlockSpec(
+            (1, 1, 1, q_rows, head_dim), lambda s, kv_h, qb, p, bt, ln, ql: (s, kv_h, qb, 0, 0)
+        )
         out_spec = pl.BlockSpec(
-            (1, 1, max_q_len, head_dim), lambda s, h, p, bt, ln, ql: (s, h, 0, 0)
+            (1, 1, 1, q_rows, head_dim), lambda s, kv_h, qb, p, bt, ln, ql: (s, kv_h, qb, 0, 0)
         )
         kv_block = (1, 1, page_size, head_dim)
-        k_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln, ql: (h // q_per_kv, bt[s, p], 0, 0))
-        v_spec = pl.BlockSpec(kv_block, lambda s, h, p, bt, ln, ql: (h // q_per_kv, bt[s, p], 0, 0))
+        k_spec = pl.BlockSpec(kv_block, _kv_index_map)
+        v_spec = pl.BlockSpec(kv_block, _kv_index_map)
 
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,  # block_tables, lengths, q_lens
@@ -661,20 +822,37 @@ if _JAX_AVAILABLE:
             in_specs=[q_spec, k_spec, v_spec],
             out_specs=out_spec,
             scratch_shapes=[
-                pltpu.VMEM((max_q_len, 1), jnp.float32),
-                pltpu.VMEM((max_q_len, 1), jnp.float32),
-                pltpu.VMEM((max_q_len, head_dim), jnp.float32),
+                pltpu.VMEM((q_rows, 1), jnp.float32),
+                pltpu.VMEM((q_rows, 1), jnp.float32),
+                pltpu.VMEM((q_rows, head_dim), jnp.float32),
             ],
         )
 
-        qt = jnp.swapaxes(q, 1, 2)  # (num_seqs, num_heads, max_q_len, head_dim)
+        q_pad = (
+            jnp.pad(q, ((0, 0), (0, padded_q_len - max_q_len), (0, 0), (0, 0)))
+            if padded_q_len > max_q_len
+            else q
+        )
+        q5 = (
+            q_pad.reshape(num_seqs, num_q_blocks, bq, num_kv_heads, q_per_kv, head_dim)
+            .transpose(0, 3, 1, 4, 2, 5)
+            .reshape(num_seqs, num_kv_heads, num_q_blocks, q_rows, head_dim)
+        )
         result: Array = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
-            out_shape=jax.ShapeDtypeStruct(qt.shape, q.dtype),
+            out_shape=jax.ShapeDtypeStruct(q5.shape, q.dtype),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel", "parallel", "arbitrary"),
+            ),
             interpret=interpret,
-        )(block_tables, lengths, q_lens, qt, k_pages, v_pages)
-        return jnp.swapaxes(result, 1, 2)
+        )(block_tables, lengths, q_lens, q5, k_pages, v_pages)
+        out = (
+            result.reshape(num_seqs, num_kv_heads, num_q_blocks, q_per_kv, bq, head_dim)
+            .transpose(0, 2, 4, 1, 3, 5)
+            .reshape(num_seqs, padded_q_len, num_heads, head_dim)
+        )
+        return out[:, :max_q_len, :, :] if padded_q_len > max_q_len else out
 
     def pallas_paged_mixed_attention(
         q: Array,
@@ -685,6 +863,7 @@ if _JAX_AVAILABLE:
         q_lens: Array,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Array:
         """Paged attention over a mixed prefill/decode batch, in one launch.
@@ -772,6 +951,9 @@ if _JAX_AVAILABLE:
         if k_pages.shape[3] != head_dim:
             raise ValueError(f"head_dim mismatch: q has {head_dim}, k_pages has {k_pages.shape[3]}")
 
+        if window is not None and window <= 0:
+            raise ValueError(f"window must be a positive int when set; got {window}")
+
         effective_scale = scale if scale is not None else 1.0 / (head_dim**0.5)
         block_tables = block_tables.astype(jnp.int32)
         lengths = lengths.astype(jnp.int32)
@@ -785,6 +967,7 @@ if _JAX_AVAILABLE:
             lengths,
             q_lens,
             scale=effective_scale,
+            window=window,
             interpret=interpret,
         )
 
@@ -798,6 +981,7 @@ else:
         lengths: Any,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Any:
         """Fallback when JAX is absent: raise a clear error rather than crash on import.
@@ -818,6 +1002,7 @@ else:
         lengths: Any,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Any:
         """Fallback when JAX is absent; gate on `supports_pallas_paged_attention()`."""
@@ -835,6 +1020,7 @@ else:
         q_lens: Any,
         *,
         scale: float | None = None,
+        window: int | None = None,
         interpret: bool = False,
     ) -> Any:
         """Fallback when JAX is absent; gate on `supports_pallas_paged_attention()`."""

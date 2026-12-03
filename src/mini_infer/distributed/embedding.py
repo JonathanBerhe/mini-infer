@@ -67,6 +67,20 @@ class VocabParallelEmbedding(nn.Embedding):
         self.vocab_per_rank = vocab_per_rank
         self.vocab_start = self.rank * vocab_per_rank
         self.vocab_end = self.vocab_start + vocab_per_rank
+        # Non-persistent device buffers keep rank bounds out of compiled FX
+        # graph constants so every TP rank compiles the exact same SPMD graph.
+        self._vocab_start_t: torch.Tensor
+        self._vocab_end_t: torch.Tensor
+        self.register_buffer(
+            "_vocab_start_t",
+            torch.tensor(self.vocab_start, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_vocab_end_t",
+            torch.tensor(self.vocab_end, dtype=torch.long),
+            persistent=False,
+        )
 
     def load_full_weight(
         self,
@@ -108,8 +122,16 @@ class VocabParallelEmbedding(nn.Embedding):
         # local coordinates `[0, vocab_per_rank)` and zero out the rest.
         # Out-of-slice IDs are clamped to 0; the mask zeros their lookup
         # so the reduction sees zeros from non-owners.
-        in_slice = (input_ids >= self.vocab_start) & (input_ids < self.vocab_end)
-        local_ids = (input_ids - self.vocab_start).clamp(min=0, max=self.vocab_per_rank - 1)
+        vocab_start: int | torch.Tensor = (
+            self._vocab_start_t
+            if self._vocab_start_t.device == input_ids.device
+            else self.vocab_start
+        )
+        vocab_end: int | torch.Tensor = (
+            self._vocab_end_t if self._vocab_end_t.device == input_ids.device else self.vocab_end
+        )
+        in_slice = (input_ids >= vocab_start) & (input_ids < vocab_end)
+        local_ids = (input_ids - vocab_start).clamp(min=0, max=self.vocab_per_rank - 1)
         # `clamp` keeps everything in bounds; the mask zeroes non-owners
         # afterwards.
         local_embeddings = functional.embedding(local_ids, self.weight)
