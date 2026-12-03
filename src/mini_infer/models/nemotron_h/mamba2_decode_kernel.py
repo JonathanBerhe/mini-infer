@@ -127,9 +127,9 @@ if _TRITON_AVAILABLE:
 
         x = tl.load(conv_base + head * HEAD_DIM + offs_p).to(tl.float32)
         b = tl.load(conv_base + inner_size + group * STATE_SIZE + offs_n).to(tl.float32)
-        c = tl.load(
-            conv_base + inner_size + group_width + group * STATE_SIZE + offs_n
-        ).to(tl.float32)
+        c = tl.load(conv_base + inner_size + group_width + group * STATE_SIZE + offs_n).to(
+            tl.float32
+        )
 
         dt_in = tl.load(dt_raw_ptr + row * stride_dt_b + head).to(tl.float32)
         dt_in = dt_in + tl.load(dt_bias_ptr + head).to(tl.float32)

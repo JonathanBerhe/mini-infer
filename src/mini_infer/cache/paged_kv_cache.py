@@ -60,10 +60,8 @@ class StaticStep:
     # The attention parameters the FlashInfer backend planned with, recorded on
     # the first eager run of the step and reused to plan before each replay.
     plan_params: tuple[Any, ...] | None = None
-    # Per-window attention parameters for models that mix full and sliding layers.
-    plan_params_by_window: dict[int | None, tuple[Any, ...]] = dataclasses.field(
-        default_factory=dict
-    )
+    # Per-(window, kv_heads, head_dim) attention parameters for hybrid/heterogeneous models.
+    plan_params_by_window: dict[Any, tuple[Any, ...]] = dataclasses.field(default_factory=dict)
     # A CUDA event after the last copy out of `staging`; None on other devices.
     copy_done: Any = None
 

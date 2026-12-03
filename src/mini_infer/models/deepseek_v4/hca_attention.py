@@ -41,9 +41,9 @@ from __future__ import annotations
 
 import torch
 
-# Max elements for one unchunked `(B, T, n_topk, c)` gather buffer (~64 MB in bf16).
-_HCA_GATHER_ELEM_LIMIT = 32 * 1024 * 1024
-_HCA_Q_CHUNK = 64
+# Max elements for one unchunked `(B, T, n_topk, c)` gather buffer (~512 MB in bf16).
+_HCA_GATHER_ELEM_LIMIT = 256 * 1024 * 1024
+_HCA_Q_CHUNK = 512
 
 
 def _hca_mqa_chunk(
@@ -65,9 +65,7 @@ def _hca_mqa_chunk(
     if use_half:
         scores = torch.matmul(q, gathered.transpose(-1, -2)).float() * softmax_scale
     else:
-        scores = (
-            torch.matmul(q.float(), gathered.float().transpose(-1, -2)) * softmax_scale
-        )
+        scores = torch.matmul(q.float(), gathered.float().transpose(-1, -2)) * softmax_scale
     scores = scores.masked_fill(is_padding.unsqueeze(2), float("-inf"))
 
     sink_col = sink_logits_f32.view(1, 1, n_h, 1).expand(bsz, seqlen, n_h, 1)
@@ -111,9 +109,7 @@ def hca_mqa_with_sink(
     batch_idx = torch.arange(bsz, device=q.device).view(bsz, 1, 1)
 
     if seqlen <= _HCA_Q_CHUNK or bsz * seqlen * n_topk * c <= _HCA_GATHER_ELEM_LIMIT:
-        return _hca_mqa_chunk(
-            q, kv, sink_logits_f32, topk_idxs, softmax_scale, batch_idx, use_half
-        )
+        return _hca_mqa_chunk(q, kv, sink_logits_f32, topk_idxs, softmax_scale, batch_idx, use_half)
 
     out = torch.empty_like(q)
     for start in range(0, seqlen, _HCA_Q_CHUNK):

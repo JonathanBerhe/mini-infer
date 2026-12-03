@@ -32,6 +32,50 @@ class DSparkDraftCache:
         self._values: list[torch.Tensor | None] = [None] * num_layers
         self._lengths: list[int] = [0] * num_layers
         self._initial_capacity = initial_capacity
+        # Static-capture state for `DSparkDrafterGraph` CUDA graph replay.
+        self._static_write_pos: torch.Tensor | None = None
+        self._static_attn_mask: torch.Tensor | None = None
+
+    @property
+    def capacity(self) -> int:
+        """Allocated sequence capacity of layer 0, or 0 if unallocated."""
+        buf = self._keys[0] if self._keys else None
+        return int(buf.shape[2]) if buf is not None else 0
+
+    def preallocate(
+        self,
+        *,
+        capacity: int,
+        num_kv_heads: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device | str,
+    ) -> None:
+        """Pre-allocate fixed contiguous K/V buffers for all layers."""
+        dev = torch.device(device)
+        target_shape = (1, num_kv_heads, capacity, head_dim)
+        for layer_idx in range(len(self._keys)):
+            buf = self._keys[layer_idx]
+            if buf is None or buf.shape != target_shape or buf.device != dev:
+                self._keys[layer_idx] = torch.zeros(target_shape, dtype=dtype, device=dev)
+                self._values[layer_idx] = torch.zeros(target_shape, dtype=dtype, device=dev)
+            self._lengths[layer_idx] = 0
+
+    def begin_static_step(self, write_pos: torch.Tensor, attn_mask: torch.Tensor) -> None:
+        """Enable static in-place writes and fixed-capacity reads during CUDA graph replay."""
+        self._static_write_pos = write_pos
+        self._static_attn_mask = attn_mask
+
+    def end_static_step(self, new_length: int) -> None:
+        """Disable static mode and set every layer's logical length to `new_length`."""
+        self._static_write_pos = None
+        self._static_attn_mask = None
+        for layer_idx in range(len(self._lengths)):
+            self._lengths[layer_idx] = new_length
+
+    def static_attn_mask(self) -> torch.Tensor | None:
+        """Return the `(1, 1, 1, capacity)` bool mask during a static step, else None."""
+        return self._static_attn_mask
 
     def _default_capacity(self, device: torch.device, required: int) -> int:
         if self._initial_capacity is not None:
@@ -45,6 +89,13 @@ class DSparkDraftCache:
         """Append `(new_keys, new_values)` (`(1, num_kv_heads, new_len, head_dim)`) and
         return the full accumulated `(keys, values)` view for this layer.
         """
+        if self._static_write_pos is not None:
+            buf_k = self._keys[layer_idx]
+            buf_v = self._values[layer_idx]
+            assert buf_k is not None and buf_v is not None
+            buf_k.index_copy_(2, self._static_write_pos, new_keys)
+            buf_v.index_copy_(2, self._static_write_pos, new_values)
+            return buf_k, buf_v
         new_len = int(new_keys.shape[2])
         cur = self._lengths[layer_idx]
         end = cur + new_len

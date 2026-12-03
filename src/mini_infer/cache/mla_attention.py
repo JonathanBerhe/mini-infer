@@ -122,7 +122,18 @@ def mla_packed_attention_forward(
                 )
             out[q_start:q_end] = sdpa_out[0, :, :, :v_dim].transpose(0, 1)
             continue
-        # fp32 attention math for CPU reference and DSA sparse mask.
+        if dsa_topk is not None:
+            from mini_infer.cache.dsa_sparse_kernel import (
+                dsa_sparse_prefill_triton,
+                supports_dsa_sparse_kernel,
+            )
+
+            if supports_dsa_sparse_kernel(q.device):
+                out[q_start:q_end] = dsa_sparse_prefill_triton(
+                    q_b, k_b, v_b, dsa_topk[batch_idx], None, softmax_scale
+                )
+                continue
+        # fp32 attention math for CPU reference and fallback.
         scores = torch.einsum("qhd,khd->qhk", q_b.float(), k_b.float()) * softmax_scale
         # DSA sparse mask: keep only the indexer-selected keys per query
         # (-inf elsewhere), broadcast over heads, before the causal mask.

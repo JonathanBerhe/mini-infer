@@ -1151,9 +1151,7 @@ class DeepseekV4ForCausalLM(BaseCausalLM):
                     [[flushed_block_position_value]], device=input_id.device
                 ).expand(batch_size, -1)  # (B, 1)
                 block_pe_by_ratio[compression_ratio] = self.compress_rotary_emb(
-                    torch.zeros(
-                        batch_size, 1, device=input_id.device, dtype=hidden_state.dtype
-                    ),
+                    torch.zeros(batch_size, 1, device=input_id.device, dtype=hidden_state.dtype),
                     flushed_block_position,
                 )  # each (B, 1, rope_head_dim)
 

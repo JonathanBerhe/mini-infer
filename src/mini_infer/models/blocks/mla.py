@@ -281,9 +281,7 @@ class MLAAttention(nn.Module):
             dsa_topk = self.indexer(hidden_states, q_latent, position_embeddings, cu_seqlens_q)
 
         # --- Absorbed MLA decode path (1 query token per request) ---
-        is_decode = len(cu_q) > 1 and all(
-            cu_q[i + 1] - cu_q[i] == 1 for i in range(len(cu_q) - 1)
-        )
+        is_decode = len(cu_q) > 1 and all(cu_q[i + 1] - cu_q[i] == 1 for i in range(len(cu_q) - 1))
         if is_decode and self.kv_b_proj.weight.is_floating_point():
             attn_out = self._attend_absorbed_decode(
                 q_nope,

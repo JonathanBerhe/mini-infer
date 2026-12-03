@@ -264,45 +264,104 @@ class _MiniMaxM3Attention(nn.Module):
                 cu_seqlens_q,
                 self.softmax_scale,
             )
-        else:
-            block_mask: list[torch.Tensor] | None = None
-            if self.indexer is not None:
-                block_mask = self.indexer.forward_cached(
-                    hidden_states,
-                    cos,
-                    sin,
-                    past_key_values,
-                    cu_seqlens_q,
-                    self.layer_idx,
-                    dtype=queries_packed.dtype,
-                )
-                # The indexer is replicated, so its masks carry ALL query-head
-                # rows; under TP the main q/k/v are column-parallel, so slice
-                # to this rank's local head range. The KV heads shard the same
-                # way, so the local rows are exactly the local groups' rows.
-                from mini_infer.distributed.group import get_rank, get_world_size
-
-                if get_world_size() > 1:
-                    local_heads = queries_packed.shape[1]
-                    start = get_rank() * local_heads
-                    block_mask = [m[:, start : start + local_heads, :] for m in block_mask]
-
-            keys_full, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(
-                self.layer_idx, "k"
+        elif (
+            self.indexer is not None
+            and queries_packed.is_cuda
+            and queries_packed.dtype in (torch.bfloat16, torch.float16)
+            and self.head_dim >= 16
+            and (self.head_dim & (self.head_dim - 1)) == 0
+            and past_key_values.pool_storage_for_stream(self.layer_idx, "k").shape[1] >= 16
+            and self.indexer.block_size
+            % past_key_values.pool_storage_for_stream(self.layer_idx, "k").shape[1]
+            == 0
+        ):
+            from mini_infer.distributed.group import get_rank, get_world_size
+            from mini_infer.models.minimax_m3.msa_paged_attention import (
+                msa_paged_prefill_triton,
+                supports_msa_kernel,
             )
-            values_full, _, _ = past_key_values.materialize_packed_stream(self.layer_idx, "v")
-            attn_packed = packed_attention_torch(
-                queries_packed,
-                keys_full,
-                values_full,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                self.softmax_scale,
-                block_mask=block_mask,
+
+            if supports_msa_kernel(queries_packed.device):
+                selections = self.indexer.select_cached(
+                    hidden_states, cos, sin, past_key_values, cu_seqlens_q, self.layer_idx
+                )
+                k_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "k")
+                v_pool = past_key_values.pool_storage_for_stream(self.layer_idx, "v")
+                if get_world_size() > 1:
+                    local_kv = k_pool.shape[2]
+                    start_kv = get_rank() * local_kv
+                    selections = [
+                        (sel[start_kv : start_kv + local_kv], k_len_r)
+                        for sel, k_len_r in selections
+                    ]
+                block_tables = past_key_values.block_tables_per_request_tensor(
+                    queries_packed.device
+                )
+                cu_q_list = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
+                attn_packed = msa_paged_prefill_triton(
+                    queries_packed,
+                    k_pool,
+                    v_pool,
+                    block_tables,
+                    cu_q_list,
+                    selections,
+                    index_block_size=self.indexer.block_size,
+                    scale=self.softmax_scale,
+                )
+            else:
+                attn_packed = self._forward_sparse_torch(
+                    hidden_states, cos, sin, past_key_values, cu_seqlens_q, queries_packed
+                )
+        else:
+            attn_packed = self._forward_sparse_torch(
+                hidden_states, cos, sin, past_key_values, cu_seqlens_q, queries_packed
             )
         attn_output = attn_packed.unsqueeze(0).reshape(*input_shape, -1).contiguous()
         out: torch.Tensor = self.o_proj(attn_output)
         return out
+
+    def _forward_sparse_torch(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        past_key_values: PagedKVCache,
+        cu_seqlens_q: torch.Tensor,
+        queries_packed: torch.Tensor,
+    ) -> torch.Tensor:
+        block_mask: list[torch.Tensor] | None = None
+        if self.indexer is not None:
+            block_mask = self.indexer.forward_cached(
+                hidden_states,
+                cos,
+                sin,
+                past_key_values,
+                cu_seqlens_q,
+                self.layer_idx,
+                dtype=queries_packed.dtype,
+            )
+            # The indexer is replicated, so its masks carry ALL query-head
+            # rows; under TP the main q/k/v are column-parallel, so slice
+            # to this rank's local head range. The KV heads shard the same
+            # way, so the local rows are exactly the local groups' rows.
+            from mini_infer.distributed.group import get_rank, get_world_size
+
+            if get_world_size() > 1:
+                local_heads = queries_packed.shape[1]
+                start = get_rank() * local_heads
+                block_mask = [m[:, start : start + local_heads, :] for m in block_mask]
+
+        keys_full, cu_seqlens_k, _ = past_key_values.materialize_packed_stream(self.layer_idx, "k")
+        values_full, _, _ = past_key_values.materialize_packed_stream(self.layer_idx, "v")
+        return packed_attention_torch(
+            queries_packed,
+            keys_full,
+            values_full,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            self.softmax_scale,
+            block_mask=block_mask,
+        )
 
     def _decode_kernel_applicable(
         self,
@@ -315,9 +374,7 @@ class _MiniMaxM3Attention(nn.Module):
             pure_decode = bool(paged_ctx["pure_decode"])
         else:
             qo = past_key_values.cu_seqlens_q_list(cu_seqlens_q)
-            pure_decode = len(qo) > 1 and all(
-                qo[i + 1] - qo[i] == 1 for i in range(len(qo) - 1)
-            )
+            pure_decode = len(qo) > 1 and all(qo[i + 1] - qo[i] == 1 for i in range(len(qo) - 1))
             if paged_ctx is not None:
                 paged_ctx["pure_decode"] = pure_decode
         if not pure_decode:

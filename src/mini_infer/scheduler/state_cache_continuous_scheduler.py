@@ -99,9 +99,9 @@ class StateCacheContinuousScheduler:
         self._model = generator.model
         self._device = generator.device
         self._dtype = generator.dtype
-        self._prefill_last_token_only = (
-            "last_token_only"
-            in inspect.signature(self._model.forward_prefill_with_cache).parameters
+        prefill_fn = getattr(self._model, "forward_prefill_with_cache", None)
+        self._prefill_last_token_only = callable(prefill_fn) and (
+            "last_token_only" in inspect.signature(prefill_fn).parameters
         )
         if cuda_graph and not supports_decode_cuda_graph(self._model, self._device):
             raise ValueError(

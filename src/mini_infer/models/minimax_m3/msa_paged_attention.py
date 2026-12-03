@@ -610,3 +610,189 @@ def msa_paged_decode(
         index_block_size=index_block_size,
         scale=scale,
     )
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _msa_paged_prefill_kernel(  # type: ignore[no-untyped-def]
+        Q_ptr,
+        K_pool_ptr,
+        V_pool_ptr,
+        block_table_ptr,
+        sel_blocks_ptr,
+        Out_ptr,
+        q_offset,
+        k_len,
+        topk_blocks,
+        ratio,
+        num_table_blocks,
+        stride_q_t,
+        stride_q_h,
+        stride_q_d,
+        stride_kv_blk,
+        stride_kv_pos,
+        stride_kv_h,
+        stride_kv_d,
+        stride_sel_h,
+        stride_sel_q,
+        stride_sel_k,
+        stride_o_t,
+        stride_o_h,
+        stride_o_d,
+        SCALE,
+        GROUP: tl.constexpr,
+        GROUP_PAD: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        POOL_BLOCK_SIZE: tl.constexpr,
+    ) -> None:
+        """One program per `(q_pos, kv_head)` reading only selected index blocks."""
+        q_pos = tl.program_id(0).to(tl.int64)
+        kv_h = tl.program_id(1).to(tl.int64)
+        q_abs = q_offset + q_pos
+
+        offs_g = tl.arange(0, GROUP_PAD)
+        g_mask = offs_g < GROUP
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_p = tl.arange(0, POOL_BLOCK_SIZE)
+        q_heads = kv_h * GROUP + offs_g
+
+        q_tile = tl.load(
+            Q_ptr
+            + q_pos * stride_q_t
+            + q_heads[:, None] * stride_q_h
+            + offs_d[None, :] * stride_q_d,
+            mask=g_mask[:, None],
+            other=0.0,
+        )
+
+        m_i = tl.full((GROUP_PAD,), -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros((GROUP_PAD,), dtype=tl.float32)
+        acc = tl.zeros((GROUP_PAD, HEAD_DIM), dtype=tl.float32)
+
+        for bi in range(0, topk_blocks):
+            idx_blk = tl.load(
+                sel_blocks_ptr + kv_h * stride_sel_h + q_pos * stride_sel_q + bi * stride_sel_k
+            ).to(tl.int64)
+            if idx_blk >= 0:
+                for sub in range(0, ratio):
+                    logical = idx_blk * ratio + sub
+                    base_pos = logical * POOL_BLOCK_SIZE
+                    if base_pos <= q_abs and base_pos < k_len and logical < num_table_blocks:
+                        phys_blk = tl.load(block_table_ptr + logical).to(tl.int64)
+                        k_pos = base_pos + offs_p
+                        valid = (k_pos <= q_abs) & (k_pos < k_len)
+                        kv_base = (
+                            phys_blk * stride_kv_blk
+                            + offs_p[:, None] * stride_kv_pos
+                            + kv_h * stride_kv_h
+                        )
+                        k_tile = tl.load(
+                            K_pool_ptr + kv_base + offs_d[None, :] * stride_kv_d,
+                            mask=valid[:, None],
+                            other=0.0,
+                        )
+                        v_tile = tl.load(
+                            V_pool_ptr + kv_base + offs_d[None, :] * stride_kv_d,
+                            mask=valid[:, None],
+                            other=0.0,
+                        )
+                        s = tl.dot(q_tile, tl.trans(k_tile)) * SCALE
+                        s = tl.where(valid[None, :], s, -float("inf"))
+                        m_ij = tl.max(s, axis=1)
+                        m_new = tl.maximum(m_i, m_ij)
+                        valid_row = m_new > -1e30
+                        alpha = tl.where(valid_row, tl.exp(m_i - m_new), 0.0)
+                        p = tl.where(valid_row[:, None], tl.exp(s - m_new[:, None]), 0.0)
+                        l_i = l_i * alpha + tl.sum(p, axis=1)
+                        acc = acc * alpha[:, None] + tl.dot(p.to(q_tile.dtype), v_tile)
+                        m_i = m_new
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        tl.store(
+            Out_ptr
+            + q_pos * stride_o_t
+            + q_heads[:, None] * stride_o_h
+            + offs_d[None, :] * stride_o_d,
+            (acc * inv_l[:, None]).to(Out_ptr.dtype.element_ty),
+            mask=g_mask[:, None],
+        )
+
+
+def msa_paged_prefill_triton(
+    q_packed: torch.Tensor,
+    k_pool_layer: torch.Tensor,
+    v_pool_layer: torch.Tensor,
+    block_tables: list[torch.Tensor],
+    cu_seqlens_q: list[int],
+    selections: list[tuple[torch.Tensor, int]],
+    *,
+    index_block_size: int,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Block-sparse Triton paged prefill reading only indexer-selected blocks."""
+    require_cuda_device(q_packed.device, "MSA paged prefill")
+    _, num_q_heads, head_dim = q_packed.shape
+    _, pool_block_size, num_kv_heads, _ = k_pool_layer.shape
+    if index_block_size % pool_block_size != 0:
+        raise ValueError(
+            f"index_block_size={index_block_size} must be a multiple of "
+            f"pool_block_size={pool_block_size}"
+        )
+    group = num_q_heads // num_kv_heads
+    group_pad = 16
+    while group_pad < group:
+        group_pad <<= 1
+    ratio = index_block_size // pool_block_size
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+
+    out = torch.empty_like(q_packed)
+    for r, (sel_r, k_len_r) in enumerate(selections):
+        q_s, q_e = cu_seqlens_q[r], cu_seqlens_q[r + 1]
+        q_len_r = q_e - q_s
+        if q_len_r == 0:
+            continue
+        q_r = q_packed[q_s:q_e].contiguous()
+        out_r = torch.empty_like(q_r)
+        # Sort selected block ids ascending so accumulation order matches the oracle.
+        sel_sorted = (
+            sel_r.to(device=q_packed.device, dtype=torch.int32).sort(dim=-1).values.contiguous()
+        )
+        bt_r = block_tables[r].to(device=q_packed.device, dtype=torch.int32).contiguous()
+        topk_blocks = sel_sorted.shape[2]
+        q_offset = k_len_r - q_len_r
+
+        _msa_paged_prefill_kernel[(q_len_r, num_kv_heads)](
+            q_r,
+            k_pool_layer,
+            v_pool_layer,
+            bt_r,
+            sel_sorted,
+            out_r,
+            q_offset,
+            k_len_r,
+            topk_blocks,
+            ratio,
+            bt_r.numel(),
+            q_r.stride(0),
+            q_r.stride(1),
+            q_r.stride(2),
+            k_pool_layer.stride(0),
+            k_pool_layer.stride(1),
+            k_pool_layer.stride(2),
+            k_pool_layer.stride(3),
+            sel_sorted.stride(0),
+            sel_sorted.stride(1),
+            sel_sorted.stride(2),
+            out_r.stride(0),
+            out_r.stride(1),
+            out_r.stride(2),
+            scale,
+            GROUP=group,
+            GROUP_PAD=group_pad,
+            HEAD_DIM=head_dim,
+            POOL_BLOCK_SIZE=pool_block_size,
+        )
+        out[q_s:q_e] = out_r
+    return out

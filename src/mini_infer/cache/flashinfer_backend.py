@@ -50,7 +50,7 @@ _FLASHINFER_DISABLED_FOR_BENCH = False
 # the SM count: on a B200 the 512-token bucket of the prefill graph asks for
 # 136 MB, more than FlashInfer's default of 128 MiB.
 _WORKSPACE_BYTES = 256 * 1024 * 1024
-_SECONDARY_WORKSPACE_BYTES = 64 * 1024 * 1024
+_SECONDARY_WORKSPACE_BYTES = 256 * 1024 * 1024
 _workspace_buffer: torch.Tensor | None = None
 # Eager wrappers are keyed by `(kv_class, is_decode, shape_key)`.
 # A model with multiple window or head shapes (such as Gemma 3 and Gemma 4)
@@ -63,11 +63,11 @@ _decode_wrapper: Any = None
 # entry so tests that reset `_last_plan = None` clear all cached plans.
 _last_plan: tuple[Any, torch.Tensor, int, tuple[int, ...], tuple[Any, ...]] | None = None
 _last_plans: dict[int, tuple[Any, torch.Tensor, int, tuple[int, ...], tuple[Any, ...]]] = {}
-# Fixed-buffer wrappers of the captured steps, by (KV class, slots, rows, capacity, window).
-_graph_wrappers: dict[tuple[str, int, int, int, int | None], Any] = {}
-# Dedicated secondary workspaces per sliding-window size so full-attention and
-# sliding-window graph wrappers keep separate FlashInfer plan metadata.
-_window_workspaces: dict[int, torch.Tensor] = {}
+# Fixed-buffer wrappers of the captured steps, by (KV class, slots, rows, capacity, shape_key).
+_graph_wrappers: dict[tuple[Any, ...], Any] = {}
+# Dedicated secondary workspaces per extra (window, num_kv_heads, head_dim) key so
+# full-attention, sliding-window, and heterogeneous-KV graph wrappers keep separate metadata.
+_window_workspaces: dict[Any, torch.Tensor] = {}
 
 
 def _plan_slot(wrapper: Any) -> int:
@@ -124,31 +124,31 @@ def _graph_wrapper_for_window(
     kv_quant: str | None,
     step: StaticStep,
     window: int | None = None,
+    shape_key: tuple[int, int] | None = None,
 ) -> Any:
-    """Return the fixed-buffer FlashInfer wrapper for a captured static step and window.
-
-    Pure decode graphs (`step.rows == step.slots`) use `backend="fa2"` so
-    Hopper GPUs run Split-KV FA2 instead of non-split FA3 while supporting any
-    GQA group ratio (including Qwen2.5 group size 7). Prefill graphs keep
-    `backend="auto"` for Hopper FA3 throughput. Full-attention wrappers share
-    `_workspace_buffer`. Sliding-window wrappers use a dedicated 64 MiB
-    workspace per distinct window size so mixed full/sliding models keep both
-    plans live across one graph replay.
-    """
+    """Return the fixed-buffer FlashInfer wrapper for a captured static step, window, and shape."""
     global _workspace_buffer
     if _workspace_buffer is None:
         _workspace_buffer = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
     assert flashinfer is not None  # _FLASHINFER_AVAILABLE checked at call site
-    key = (_wrapper_key(kv_quant), step.slots, step.rows, step.capacity, window)
+    ws_key: Any = (window, shape_key) if shape_key is not None else window
+    key = (_wrapper_key(kv_quant), step.slots, step.rows, step.capacity, ws_key)
     wrapper = _graph_wrappers.get(key)
     if wrapper is None:
-        if window is None:
+        use_primary = window is None and (
+            not _window_workspaces
+            or not any(k[4] != ws_key and k[0] == _wrapper_key(kv_quant) for k in _graph_wrappers)
+        )
+        if use_primary:
             ws = _workspace_buffer
         else:
-            win_ws = _window_workspaces.get(window)
+            win_ws = _window_workspaces.get(ws_key)
             if win_ws is None or win_ws.device != device:
-                win_ws = torch.empty(_SECONDARY_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-                _window_workspaces[window] = win_ws
+                ws_bytes = (
+                    _WORKSPACE_BYTES if step.rows > step.slots else _SECONDARY_WORKSPACE_BYTES
+                )
+                win_ws = torch.empty(ws_bytes, dtype=torch.uint8, device=device)
+                _window_workspaces[ws_key] = win_ws
             ws = win_ws
         is_decode_graph = step.rows == step.slots
         backend = "fa2" if is_decode_graph else "auto"
@@ -288,8 +288,9 @@ def flashinfer_attention_forward(
     if step is not None:
         # A captured step runs on a wrapper with fixed buffers for its shape and window.
         if _graph_wrapper is _DEFAULT_GRAPH_WRAPPER:
+            shape_pair = (num_kv_heads, head_dim)
             prefill_wrapper = _graph_wrapper_for_window(
-                device, cache._pool.kv_quant, step, window=window
+                device, cache._pool.kv_quant, step, window=window, shape_key=shape_pair
             )
         else:
             prefill_wrapper = _graph_wrapper(device, cache._pool.kv_quant, step)
@@ -385,9 +386,7 @@ def flashinfer_attention_forward(
                 "plan the static step before the capture (plan_static_step)"
             )
         qo_indptr = (
-            step.qo_indptr
-            if step is not None
-            else torch.tensor(qo_indptr_list, dtype=torch.int32)
+            step.qo_indptr if step is not None else torch.tensor(qo_indptr_list, dtype=torch.int32)
         )
         prefill_wrapper.plan(
             qo_indptr,
@@ -414,7 +413,7 @@ def flashinfer_attention_forward(
         )
         if step is not None:
             step.plan_params = params
-            step.plan_params_by_window[window] = params
+            step.plan_params_by_window[(window, num_kv_heads, head_dim)] = params
     if kv_cache_sf is not None:
         out: torch.Tensor = prefill_wrapper.run(
             q, kv_cache, k_scale=k_scale, v_scale=v_scale, kv_cache_sf=kv_cache_sf
@@ -526,7 +525,11 @@ def plan_static_step(cache: PagedKVCache, device: torch.device) -> None:
             ) = params
             if _graph_wrapper is _DEFAULT_GRAPH_WRAPPER:
                 wrapper = _graph_wrapper_for_window(
-                    device, cache._pool.kv_quant, step, window=window
+                    device,
+                    cache._pool.kv_quant,
+                    step,
+                    window=window,
+                    shape_key=(num_kv_heads, head_dim),
                 )
             else:
                 wrapper = _graph_wrapper(device, cache._pool.kv_quant, step)

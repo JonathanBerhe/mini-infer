@@ -188,6 +188,21 @@ def packed_attention_forward(
         )
 
     if (
+        head_dim > 256
+        and cache._pool.kv_quant is None
+        and (cache.static_step is not None or q.shape[0] == cu_seqlens_q.shape[0] - 1)
+    ):
+        from mini_infer.cache.wide_head_attention import (
+            supports_wide_head_attention,
+            wide_head_paged_attention_forward,
+        )
+
+        if supports_wide_head_attention(q.device, head_dim, cache._pool.block_size):
+            return wide_head_paged_attention_forward(
+                q, cache, layer_idx, cu_seqlens_q, softmax_scale, window=window
+            )
+
+    if (
         head_dim <= 256
         and window is None
         and cache._pool.kv_quant == "turbo3"

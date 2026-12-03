@@ -93,26 +93,24 @@ class DSparkAttention(nn.Module):
         q = self.q_norm(q).transpose(1, 2)
 
         kv_in = torch.cat([target_hidden_states, hidden_states], dim=1)
-        k = self.k_proj(kv_in).view(
-            bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
-        )
-        v = self.v_proj(kv_in).view(
-            bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim
-        )
+        k = self.k_proj(kv_in).view(bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim)
+        v = self.v_proj(kv_in).view(bsz, ctx_len + q_len, self.num_key_value_heads, self.head_dim)
         k = self.k_norm(k).transpose(1, 2)
         v = v.transpose(1, 2)
 
         cos, sin = position_embeddings
         q, k = apply_dspark_rotary_pos_emb(q, k, cos, sin)
 
+        attn_mask: torch.Tensor | None = None
         if past_key_values is not None:
             k, v = past_key_values.update(self.layer_idx, k, v)
+            attn_mask = past_key_values.static_attn_mask()
 
         attn_output = functional.scaled_dot_product_attention(
             q,
             k,
             v,
-            attn_mask=None,
+            attn_mask=attn_mask,
             is_causal=False,
             scale=self.scaling,
             enable_gqa=(self.num_key_value_groups > 1),

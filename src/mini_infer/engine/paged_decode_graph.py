@@ -53,12 +53,18 @@ def paged_decode_graph_blocker(
         return f"the {name} needs FlashInfer, which this process cannot import"
     if block_pool.kv_quant not in (None, "fp8"):
         return f"the {name} writes uncompressed or fp8 KV pools only"
-    shapes = {
-        (block_pool.num_kv_heads_for_layer(i), block_pool.head_dim_for_layer(i))
-        for i in range(block_pool.num_layers)
-    }
-    if len(shapes) != 1:
-        return f"the {name} needs the same KV head count and head size in every layer"
+    from mini_infer.cache.wide_head_attention import supports_wide_head_attention
+
+    for i in range(block_pool.num_layers):
+        head_dim = block_pool.head_dim_for_layer(i)
+        if head_dim > 256 and (
+            block_pool.kv_quant is not None
+            or not supports_wide_head_attention(device, head_dim, block_pool.block_size)
+        ):
+            return (
+                f"the {name} needs an uncompressed pool and wide-head Triton support "
+                f"for head_dim={head_dim}"
+            )
     return None
 
 

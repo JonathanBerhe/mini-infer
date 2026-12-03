@@ -497,6 +497,46 @@ class _KimiDeltaAttention(nn.Module):
         """
         batch, seq_len, _ = x.shape
         if seq_len == 1 and layer_state is not None:
+            from mini_infer.models.blocks.kda_kernel import (
+                _is_power_of_two,
+                kda_decode_step_triton,
+                supports_kda_kernel,
+            )
+
+            if (
+                supports_kda_kernel(x.device)
+                and _is_power_of_two(self.head_dim)
+                and _is_power_of_two(self.q_conv1d.kernel_size)
+            ):
+                gate_features = self.f_b_proj(self.f_a_proj(x))[:, 0]
+                b_raw = self.b_proj(x)[:, 0]
+                z_in = (
+                    self.g_proj(x) if self.use_full_rank_gate else self.g_b_proj(self.g_a_proj(x))
+                )[:, 0]
+                out = kda_decode_step_triton(
+                    q_in=self.q_proj(x)[:, 0],
+                    k_in=self.k_proj(x)[:, 0],
+                    v_in=self.v_proj(x)[:, 0],
+                    gate_features=gate_features,
+                    b_raw=b_raw,
+                    z_in=z_in,
+                    q_conv_weight=self.q_conv1d.weight,
+                    k_conv_weight=self.k_conv1d.weight,
+                    v_conv_weight=self.v_conv1d.weight,
+                    a_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    norm_weight=self.o_norm_weight,
+                    conv_q=layer_state.conv_q,
+                    conv_k=layer_state.conv_k,
+                    conv_v=layer_state.conv_v,
+                    recurrent_state=layer_state.recurrent_state,
+                    num_heads=self.num_heads,
+                    head_dim=self.head_dim,
+                    rms_eps=self.o_norm_eps,
+                    gate_lower_bound=self.gate_lower_bound,
+                )
+                out_triton: torch.Tensor = self.o_proj(out)
+                return out_triton
             q_step, new_conv_q = causal_conv1d_step(
                 self.q_proj(x)[:, 0], self.q_conv1d.weight, layer_state.conv_q
             )
@@ -513,15 +553,9 @@ class _KimiDeltaAttention(nn.Module):
             conv_q = layer_state.conv_q if layer_state is not None else None
             conv_k = layer_state.conv_k if layer_state is not None else None
             conv_v = layer_state.conv_v if layer_state is not None else None
-            q_raw, new_conv_q = causal_conv1d_prefill(
-                self.q_proj(x), self.q_conv1d.weight, conv_q
-            )
-            k_raw, new_conv_k = causal_conv1d_prefill(
-                self.k_proj(x), self.k_conv1d.weight, conv_k
-            )
-            v_raw, new_conv_v = causal_conv1d_prefill(
-                self.v_proj(x), self.v_conv1d.weight, conv_v
-            )
+            q_raw, new_conv_q = causal_conv1d_prefill(self.q_proj(x), self.q_conv1d.weight, conv_q)
+            k_raw, new_conv_k = causal_conv1d_prefill(self.k_proj(x), self.k_conv1d.weight, conv_k)
+            v_raw, new_conv_v = causal_conv1d_prefill(self.v_proj(x), self.v_conv1d.weight, conv_v)
 
         gate_features = self.f_b_proj(self.f_a_proj(x))
         if self.gate_lower_bound is None:
@@ -668,6 +702,8 @@ class _KimiMlaAttention(nn.Module):
         x: torch.Tensor,
         layer_state: KimiMlaLayerState | None,
         row_starts: torch.Tensor,
+        *,
+        static_decode: bool = False,
     ) -> torch.Tensor:
         """Args:
         x: `(batch, seq_len, hidden)` new tokens.
@@ -675,6 +711,9 @@ class _KimiMlaAttention(nn.Module):
             layer), or None for a stateless full-sequence pass (parity path).
         row_starts: `(batch,)` global position of `x[:, 0]` per row.
             Uniform for (chunked) prefill; per-row for ragged decode.
+        static_decode: when True (CUDA graph decode), write at `row_starts`
+            and attend over the full static buffer with a device-side causal
+            mask so zero host syncs occur.
         """
         batch, seq_len, _ = x.shape
         q_lora: torch.Tensor | None = None
@@ -692,6 +731,21 @@ class _KimiMlaAttention(nn.Module):
         kv_new = torch.cat([self.kv_a_layernorm(latent_new), k_rot_new], dim=-1)
         index_new = self.indexer.keys(x) if self.indexer is not None else None
         index_hist = index_new
+
+        if static_decode and layer_state is not None and seq_len == 1:
+            rows = torch.arange(batch, device=x.device)
+            layer_state.kv[rows, row_starts] = kv_new[:, 0].to(layer_state.kv.dtype)
+            kv_hist = layer_state.kv.to(x.dtype)
+            total_k = kv_hist.shape[1]
+            key_positions = torch.arange(total_k, device=x.device)
+            valid = key_positions.view(1, 1, total_k) <= row_starts.view(batch, 1, 1)
+            attn = self._attend_absorbed(queries, kv_hist, valid)
+            attn = attn.reshape(batch, seq_len, -1)
+            if self.use_output_gate:
+                attn = attn * torch.sigmoid(self.g_proj(x))
+            out_static: torch.Tensor = self.o_proj(attn)
+            return out_static
+
         # The one host read of the layer: the end of the longest row.
         end = int(row_starts.max()) + seq_len
         if layer_state is None:
@@ -738,8 +792,15 @@ class _KimiMlaAttention(nn.Module):
                 )
                 attn = self._attend_absorbed(queries, kv_sel, valid)
             else:
-                valid = self.indexer.select(x, q_lora, index_hist, valid)
-                attn = self._attend_decompressed(queries, kv_hist, valid)
+                # Sparse prefill: run Triton sparse DSA kernel on CUDA when available.
+                from mini_infer.cache.dsa_sparse_kernel import supports_dsa_sparse_kernel
+
+                if supports_dsa_sparse_kernel(x.device) and seq_len > 1:
+                    top_idx, top_valid = self.indexer.select_indices(x, q_lora, index_hist, valid)
+                    attn = self._attend_decompressed_sparse(queries, kv_hist, top_idx, top_valid)
+                else:
+                    valid = self.indexer.select(x, q_lora, index_hist, valid)
+                    attn = self._attend_decompressed(queries, kv_hist, valid)
         elif use_absorbed:
             attn = self._attend_absorbed(queries, kv_hist, valid)
         else:
@@ -750,8 +811,41 @@ class _KimiMlaAttention(nn.Module):
         result: torch.Tensor = self.o_proj(attn)
         return result
 
+    def _attend_decompressed_sparse(
+        self,
+        queries: torch.Tensor,
+        kv_hist: torch.Tensor,
+        top_idx: torch.Tensor,
+        top_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rebuild per-head K/V and run Triton sparse DSA attention over `top_idx`."""
+        from mini_infer.cache.dsa_sparse_kernel import dsa_sparse_prefill_triton
+
+        batch = queries.shape[0]
+        kv_latent, k_rot = torch.split(kv_hist, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        decompressed = self.kv_b_proj(kv_latent).view(
+            batch, -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+        )
+        k_nope, values = torch.split(decompressed, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+        keys = torch.cat([k_nope, k_rot.unsqueeze(2).expand(-1, -1, self.num_heads, -1)], dim=-1)
+        outs = [
+            dsa_sparse_prefill_triton(
+                queries[b],
+                keys[b],
+                values[b],
+                top_idx[b],
+                top_valid[b],
+                self.softmax_scale,
+            )
+            for b in range(batch)
+        ]
+        return torch.stack(outs, dim=0)
+
     def _attend_decompressed(
-        self, queries: torch.Tensor, kv_hist: torch.Tensor, valid: torch.Tensor
+        self,
+        queries: torch.Tensor,
+        kv_hist: torch.Tensor,
+        valid: torch.Tensor,
     ) -> torch.Tensor:
         """Rebuild per-head keys and values, then attend: the span form.
 
@@ -766,6 +860,32 @@ class _KimiMlaAttention(nn.Module):
         k_nope, values = torch.split(decompressed, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         # NoPE: the rope-dim split concatenates UNROTATED, broadcast to heads.
         keys = torch.cat([k_nope, k_rot.unsqueeze(2).expand(-1, -1, self.num_heads, -1)], dim=-1)
+        if (
+            queries.is_cuda
+            and queries.dtype in (torch.bfloat16, torch.float16)
+            and self.qk_head_dim >= self.v_head_dim
+        ):
+            q_4d = queries.transpose(1, 2)
+            k_4d = keys.transpose(1, 2)
+            v_pad = (
+                functional.pad(values, (0, self.qk_head_dim - self.v_head_dim))
+                if self.qk_head_dim > self.v_head_dim
+                else values
+            )
+            v_4d = v_pad.transpose(1, 2)
+            if self.indexer is None and queries.shape[1] == kv_hist.shape[1]:
+                sdpa_out = functional.scaled_dot_product_attention(
+                    q_4d, k_4d, v_4d, is_causal=True, scale=self.softmax_scale
+                )
+            else:
+                sdpa_out = functional.scaled_dot_product_attention(
+                    q_4d,
+                    k_4d,
+                    v_4d,
+                    attn_mask=valid.unsqueeze(1),
+                    scale=self.softmax_scale,
+                )
+            return sdpa_out[..., : self.v_head_dim].transpose(1, 2)
         scores = torch.einsum("bqhd,bkhd->bhqk", queries.float(), keys.float())
         scores = scores * self.softmax_scale
         scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
@@ -803,9 +923,7 @@ class _KimiMlaAttention(nn.Module):
         )
         q_absorbed = torch.cat([torch.einsum("bqhd,hdc->bqhc", q_nope, w_uk), q_rope], dim=-1)
         rows = kv_hist.to(dtype=compute_dtype)
-        scores = (
-            torch.einsum("bqhc,bkc->bhqk", q_absorbed, rows).float() * self.softmax_scale
-        )
+        scores = torch.einsum("bqhc,bkc->bhqk", q_absorbed, rows).float() * self.softmax_scale
         scores = scores.masked_fill(~valid.unsqueeze(1), float("-inf"))
         weights = scores.softmax(dim=-1).to(dtype=compute_dtype)
         latent_out = torch.einsum("bhqk,bkc->bqhc", weights, rows[..., : self.kv_lora_rank])
@@ -847,20 +965,23 @@ class _KimiMoeGate(nn.Module):
         choice = scores + self.e_score_correction_bias.float()
 
         num_tokens = x_flat.shape[0]
-        per_group = self.num_experts // self.num_expert_group
-        group_scores = (
-            choice.view(num_tokens, self.num_expert_group, per_group).topk(2, dim=-1)[0].sum(-1)
-        )
-        group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(num_tokens, self.num_expert_group, per_group)
-            .reshape(num_tokens, -1)
-        )
-        dropped = 0.0 if self.weights_from_biased_scores else float("-inf")
-        masked_choice = choice.masked_fill(~score_mask.bool(), dropped)
+        if self.num_expert_group <= 1 or self.topk_group >= self.num_expert_group:
+            masked_choice = choice
+        else:
+            per_group = self.num_experts // self.num_expert_group
+            group_scores = (
+                choice.view(num_tokens, self.num_expert_group, per_group).topk(2, dim=-1)[0].sum(-1)
+            )
+            group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
+            group_mask = torch.zeros_like(group_scores)
+            group_mask.scatter_(1, group_idx, 1)
+            score_mask = (
+                group_mask.unsqueeze(-1)
+                .expand(num_tokens, self.num_expert_group, per_group)
+                .reshape(num_tokens, -1)
+            )
+            dropped = 0.0 if self.weights_from_biased_scores else float("-inf")
+            masked_choice = choice.masked_fill(~score_mask.bool(), dropped)
         topk_indices = torch.topk(masked_choice, k=self.top_k, dim=-1, sorted=False)[1]
         weight_source = choice if self.weights_from_biased_scores else scores
         topk_weights = weight_source.gather(1, topk_indices)
@@ -1087,13 +1208,15 @@ class _KimiDecoderLayer(nn.Module):
         x: torch.Tensor,
         layer_state: KimiKdaLayerState | KimiMlaLayerState | None,
         row_starts: torch.Tensor,
+        *,
+        static_decode: bool = False,
     ) -> torch.Tensor:
         if self.is_kda:
             assert layer_state is None or isinstance(layer_state, KimiKdaLayerState)
             out: torch.Tensor = self.self_attn(x, layer_state)
             return out
         assert layer_state is None or isinstance(layer_state, KimiMlaLayerState)
-        out = self.self_attn(x, layer_state, row_starts)
+        out = self.self_attn(x, layer_state, row_starts, static_decode=static_decode)
         return out
 
     def _ffn(self, x: torch.Tensor) -> torch.Tensor:
@@ -1108,11 +1231,18 @@ class _KimiDecoderLayer(nn.Module):
         layer_state: KimiKdaLayerState | KimiMlaLayerState | None,
         row_starts: torch.Tensor,
         block_residual: torch.Tensor | None,
+        *,
+        static_decode: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Returns `(hidden_states, block_residual)`; the second is None
         without AttnRes and `(batch, seq_len, num_blocks, hidden)` with it."""
         if self.attn_res_block_size is None:
-            x = self._attention(self.input_layernorm(hidden_states), layer_state, row_starts)
+            x = self._attention(
+                self.input_layernorm(hidden_states),
+                layer_state,
+                row_starts,
+                static_decode=static_decode,
+            )
             hidden_states = hidden_states + x
             x = self._ffn(self.post_attention_layernorm(hidden_states))
             return hidden_states + x, block_residual
@@ -1133,7 +1263,12 @@ class _KimiDecoderLayer(nn.Module):
             block_residual = torch.cat([block_residual, hidden_states.unsqueeze(-2)], dim=-2)
             prefix_sum = None
 
-        attn_out = self._attention(self.input_layernorm(attn_input), layer_state, row_starts)
+        attn_out = self._attention(
+            self.input_layernorm(attn_input),
+            layer_state,
+            row_starts,
+            static_decode=static_decode,
+        )
         prefix_sum = attn_out if prefix_sum is None else prefix_sum + attn_out
 
         ffn_input = attn_res_mix(
@@ -1179,6 +1314,35 @@ class KimiLinearForCausalLM(BaseCausalLM):
     # Decodes via the per-request KimiStateCache (KDA matrix state + dense
     # MLA buffers), not the shared PagedKVCache.
     USES_STATE_CACHE: ClassVar[bool] = True
+    SUPPORTS_DECODE_CUDA_GRAPH: ClassVar[bool] = True
+
+    def can_capture_decode(self, device: torch.device | str) -> bool:
+        """True when all KDA, MLA, and MoE layers run host-sync-free on `device`."""
+        from mini_infer.models.blocks.kda_kernel import _is_power_of_two, supports_kda_kernel
+
+        if self.cfg.uses_dsa:
+            return False
+        if not (
+            supports_kda_kernel(device)
+            and _is_power_of_two(self.cfg.kda_head_dim)
+            and _is_power_of_two(self.cfg.kda_conv_kernel_size)
+        ):
+            return False
+        model_dtype = self.model.embed_tokens.weight.dtype
+        has_moe = any(self.cfg.is_moe_layer(i) for i in range(self.cfg.num_hidden_layers))
+        if has_moe and not supports_grouped_experts(device, model_dtype):
+            # FP4-packed K3 experts work on Hopper/Blackwell regardless of bf16 check.
+            first_moe = next(
+                (
+                    layer.block_sparse_moe
+                    for layer in self.model.layers
+                    if isinstance(getattr(layer, "block_sparse_moe", None), _KimiMoe)
+                ),
+                None,
+            )
+            if not isinstance(first_moe, _KimiMoe) or first_moe._fp4_gate_up is None:
+                return False
+        return True
 
     def __init__(self, cfg: KimiLinearConfig) -> None:
         super().__init__()
@@ -1197,6 +1361,7 @@ class KimiLinearForCausalLM(BaseCausalLM):
         row_starts: torch.Tensor,
         *,
         last_token_only: bool = False,
+        static_decode: bool = False,
     ) -> torch.Tensor:
         hidden = self.model.embed_tokens(input_ids)
         block_residual: torch.Tensor | None = None
@@ -1204,7 +1369,13 @@ class KimiLinearForCausalLM(BaseCausalLM):
             block_residual = hidden.new_zeros(*hidden.shape[:-1], 0, hidden.shape[-1])
         for layer_idx, layer_module in enumerate(self.model.layers):
             layer_state = state_cache.layer(layer_idx) if state_cache is not None else None
-            hidden, block_residual = layer_module(hidden, layer_state, row_starts, block_residual)
+            hidden, block_residual = layer_module(
+                hidden,
+                layer_state,
+                row_starts,
+                block_residual,
+                static_decode=static_decode,
+            )
         if last_token_only:
             hidden = hidden[:, -1:, :]
             if block_residual is not None:
@@ -1328,6 +1499,15 @@ class KimiLinearForCausalLM(BaseCausalLM):
         if positions.shape != (batch,):
             raise ValueError(f"positions shape {tuple(positions.shape)} != (B={batch},)")
         return self._run(input_id, state_cache, positions.to(torch.long))
+
+    def decode_step_static(
+        self,
+        input_id: torch.Tensor,
+        positions: torch.Tensor,
+        state_cache: KimiStateCache,
+    ) -> torch.Tensor:
+        """Host-sync-free decode step captured by `DecodeCudaGraph`."""
+        return self._run(input_id, state_cache, positions, static_decode=True)
 
     def _check_cache(self, state_cache: KimiStateCache) -> None:
         if state_cache.num_layers != self.cfg.num_hidden_layers:

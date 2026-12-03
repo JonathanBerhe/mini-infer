@@ -194,9 +194,7 @@ def ssd_chunked(
         q_h = queries.to(compute_dtype)
         k_h = keys.to(compute_dtype)
         v_h = values.to(compute_dtype)
-        scores = (torch.matmul(q_h, k_h.transpose(-1, -2)).float() * decay_matrix).to(
-            compute_dtype
-        )
+        scores = (torch.matmul(q_h, k_h.transpose(-1, -2)).float() * decay_matrix).to(compute_dtype)
         y_diag = torch.matmul(scores, v_h).float()
         decay_to_end = torch.exp(log_decay_cum[..., -1:] - log_decay_cum)
         v_decayed = (values * decay_to_end.unsqueeze(-1)).to(compute_dtype)

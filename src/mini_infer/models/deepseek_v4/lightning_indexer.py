@@ -60,9 +60,9 @@ if TYPE_CHECKING:
     from mini_infer.cache.state_cache import _IndexerState
 
 
-# Max elements in one `(B, T_c, n_h, n_k)` indexer score tile (~64 MB in fp32).
-_INDEXER_SCORE_ELEM_LIMIT = 16 * 1024 * 1024
-_INDEXER_Q_CHUNK = 128
+# Max elements in one `(B, T_c, n_h, n_k)` indexer score tile (~256 MB in fp32).
+_INDEXER_SCORE_ELEM_LIMIT = 64 * 1024 * 1024
+_INDEXER_Q_CHUNK = 512
 
 
 def _score_indexer_queries(
@@ -76,15 +76,9 @@ def _score_indexer_queries(
     if n_k == 0:
         return torch.empty((bsz, seqlen, 0), dtype=torch.float32, device=q.device)
     use_half = (
-        q.is_cuda
-        and q.dtype in (torch.bfloat16, torch.float16)
-        and compressed_k.dtype == q.dtype
+        q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and compressed_k.dtype == q.dtype
     )
-    k_t = (
-        compressed_k.transpose(-1, -2)
-        if use_half
-        else compressed_k.float().transpose(-1, -2)
-    )
+    k_t = compressed_k.transpose(-1, -2) if use_half else compressed_k.float().transpose(-1, -2)
     weights_f32 = weights.float()
 
     def _chunk(q_c: torch.Tensor, w_c: torch.Tensor) -> torch.Tensor:

@@ -290,9 +290,7 @@ class ContiguousFlashInferPlan:
         self._host_last_page = torch.empty(batch_size, dtype=torch.int32, pin_memory=self._pin)
         self._last_qo_len = -1
         self._device_arange = torch.arange(total_pages, dtype=torch.int32, device=device)
-        self._cpu_arange = (
-            torch.arange(total_pages, dtype=torch.int32) if batch_size > 1 else None
-        )
+        self._cpu_arange = torch.arange(total_pages, dtype=torch.int32) if batch_size > 1 else None
         self._host_indices = (
             torch.empty(total_pages, dtype=torch.int32, pin_memory=self._pin)
             if batch_size > 1

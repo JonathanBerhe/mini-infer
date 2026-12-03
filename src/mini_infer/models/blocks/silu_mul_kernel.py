@@ -95,7 +95,6 @@ if _TRITON_AVAILABLE:
         silu = tl.div_rn(gate, 1.0 + exp_neg).to(out_ty).to(tl.float32)
         tl.store(out_ptr + row * n_cols + cols, (silu * up).to(out_ty), mask=ok)
 
-
     @triton.jit  # type: ignore[untyped-decorator]
     def _clamped_swiglu_kernel(  # type: ignore[no-untyped-def]
         gate_ptr,

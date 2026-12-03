@@ -170,9 +170,7 @@ def fused_rms_norm(
         raise RuntimeError("fused_rms_norm needs Triton")
     n_rows, n_cols = rows.shape
     dtype = (
-        rows.dtype
-        if (weight is None or gemma)
-        else torch.promote_types(weight.dtype, rows.dtype)
+        rows.dtype if (weight is None or gemma) else torch.promote_types(weight.dtype, rows.dtype)
     )
     out = torch.empty(shape, dtype=dtype, device=rows.device)
     if n_rows == 0:
