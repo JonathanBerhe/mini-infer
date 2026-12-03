@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
@@ -186,3 +187,137 @@ def get_rank() -> int:
     if is_initialized():
         return dist.get_rank()
     return 0
+
+
+@dataclass(frozen=True)
+class ParallelTopology:
+    """Rank coordinates and optional process groups across TP, CP, DP, and EP.
+
+    Rank order puts tensor parallelism innermost, context parallelism next, and
+    data parallelism outermost: `rank = (dp_rank * cp_size + cp_rank) * tp_size + tp_rank`.
+    Expert parallelism groups `ep_size` consecutive ranks so DP attention ranks
+    can share a single expert-parallel MoE pool (such as `dp_size == ep_size == world_size`
+    with `tp_size == 1`).
+    """
+
+    world_size: int = 1
+    rank: int = 0
+    tp_size: int = 1
+    tp_rank: int = 0
+    tp_group: dist.ProcessGroup | None = None
+    cp_size: int = 1
+    cp_rank: int = 0
+    cp_group: dist.ProcessGroup | None = None
+    dp_size: int = 1
+    dp_rank: int = 0
+    dp_group: dist.ProcessGroup | None = None
+    ep_size: int = 1
+    ep_rank: int = 0
+    ep_group: dist.ProcessGroup | None = None
+
+    @classmethod
+    def single(cls) -> ParallelTopology:
+        """Return the single-rank topology with no collective groups."""
+        return cls()
+
+    @classmethod
+    def from_mesh(
+        cls,
+        world_size: int,
+        rank: int,
+        *,
+        tp_size: int = 1,
+        cp_size: int = 1,
+        dp_size: int = 1,
+        ep_size: int = 1,
+        create_groups: bool = False,
+    ) -> ParallelTopology:
+        """Build a validated parallel topology for `(world_size, rank)`.
+
+        Requires `tp_size * cp_size * dp_size == world_size` and
+        `world_size % ep_size == 0`. When `create_groups=True` and a process
+        group is live, allocates the matching `torch.distributed` subgroups.
+        """
+        for name, val in (
+            ("world_size", world_size),
+            ("tp_size", tp_size),
+            ("cp_size", cp_size),
+            ("dp_size", dp_size),
+            ("ep_size", ep_size),
+        ):
+            if val < 1:
+                raise ValueError(f"{name} must be >= 1, got {val}")
+        if not (0 <= rank < world_size):
+            raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
+        if tp_size * cp_size * dp_size != world_size:
+            raise ValueError(
+                f"tp_size ({tp_size}) * cp_size ({cp_size}) * dp_size ({dp_size}) "
+                f"must equal world_size ({world_size})"
+            )
+        if world_size % ep_size != 0:
+            raise ValueError(f"world_size ({world_size}) must be divisible by ep_size ({ep_size})")
+
+        tp_rank = rank % tp_size
+        cp_rank = (rank // tp_size) % cp_size
+        dp_rank = rank // (tp_size * cp_size)
+        ep_rank = rank % ep_size
+
+        tp_group: dist.ProcessGroup | None = None
+        cp_group: dist.ProcessGroup | None = None
+        dp_group: dist.ProcessGroup | None = None
+        ep_group: dist.ProcessGroup | None = None
+
+        if create_groups and is_initialized():
+            if tp_size > 1:
+                for dp_i in range(dp_size):
+                    for cp_i in range(cp_size):
+                        base = (dp_i * cp_size + cp_i) * tp_size
+                        members = list(range(base, base + tp_size))
+                        pg = dist.new_group(ranks=members)
+                        if rank in members:
+                            assert isinstance(pg, dist.ProcessGroup)
+                            tp_group = pg
+            if cp_size > 1:
+                for dp_i in range(dp_size):
+                    for tp_i in range(tp_size):
+                        members = [
+                            (dp_i * cp_size + cp_i) * tp_size + tp_i for cp_i in range(cp_size)
+                        ]
+                        pg = dist.new_group(ranks=members)
+                        if rank in members:
+                            assert isinstance(pg, dist.ProcessGroup)
+                            cp_group = pg
+            if dp_size > 1:
+                for cp_i in range(cp_size):
+                    for tp_i in range(tp_size):
+                        members = [
+                            (dp_i * cp_size + cp_i) * tp_size + tp_i for dp_i in range(dp_size)
+                        ]
+                        pg = dist.new_group(ranks=members)
+                        if rank in members:
+                            assert isinstance(pg, dist.ProcessGroup)
+                            dp_group = pg
+            if ep_size > 1:
+                for ep_base in range(0, world_size, ep_size):
+                    members = list(range(ep_base, ep_base + ep_size))
+                    pg = dist.new_group(ranks=members)
+                    if rank in members:
+                        assert isinstance(pg, dist.ProcessGroup)
+                        ep_group = pg
+
+        return cls(
+            world_size=world_size,
+            rank=rank,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            tp_group=tp_group,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
+            cp_group=cp_group,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
+            dp_group=dp_group,
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            ep_group=ep_group,
+        )

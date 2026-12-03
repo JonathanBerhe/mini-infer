@@ -22,7 +22,19 @@ from mini_infer.distributed.comm import (
     broadcast,
 )
 from mini_infer.distributed.embedding import VocabParallelEmbedding
+from mini_infer.distributed.expert_parallel import (
+    DispatchedTokens,
+    DispatchState,
+    DpAttentionBatch,
+    ExpertParallelDispatcher,
+    ExpertPartition,
+    pad_dp_hidden_states,
+    simulate_ep_moe,
+    sync_dp_token_counts,
+    unpad_dp_hidden_states,
+)
 from mini_infer.distributed.group import (
+    ParallelTopology,
     destroy_distributed,
     get_rank,
     get_world_size,
@@ -41,6 +53,12 @@ from mini_infer.distributed.loader import (
 
 __all__ = [
     "ColumnParallelLinear",
+    "DispatchState",
+    "DispatchedTokens",
+    "DpAttentionBatch",
+    "ExpertParallelDispatcher",
+    "ExpertPartition",
+    "ParallelTopology",
     "QKVParallelLinear",
     "RowParallelLinear",
     "VocabParallelEmbedding",
@@ -56,4 +74,8 @@ __all__ = [
     "is_initialized",
     "load_safetensors_streaming_with_tp",
     "load_state_dict_with_tp",
+    "pad_dp_hidden_states",
+    "simulate_ep_moe",
+    "sync_dp_token_counts",
+    "unpad_dp_hidden_states",
 ]

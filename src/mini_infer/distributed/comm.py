@@ -73,6 +73,7 @@ def all_to_all_single(
     input_: torch.Tensor,
     output_split_sizes: list[int] | None = None,
     input_split_sizes: list[int] | None = None,
+    group: dist.ProcessGroup | None = None,
 ) -> None:
     """Send `input_split_sizes[i]` rows to rank `i`, receive `output_split_sizes[i]`.
 
@@ -83,7 +84,12 @@ def all_to_all_single(
 
     No-op (`output.copy_(input_)`) when `world_size == 1`.
     """
-    if get_world_size() == 1:
+    group_size = (
+        dist.get_world_size(group=group)
+        if (group is not None and is_initialized())
+        else get_world_size()
+    )
+    if group_size == 1:
         if output.shape != input_.shape:
             raise ValueError(
                 "all_to_all_single at world_size=1 requires output.shape == input_.shape, "
@@ -100,6 +106,7 @@ def all_to_all_single(
         input_,
         output_split_sizes=output_split_sizes,
         input_split_sizes=input_split_sizes,
+        group=group,
     )
 
 
