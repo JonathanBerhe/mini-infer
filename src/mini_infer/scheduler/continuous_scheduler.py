@@ -63,14 +63,9 @@ import torch
 from mini_infer.cache.paged_kv_cache import PagedKVCache
 from mini_infer.device import is_cuda_device
 from mini_infer.engine.device_tokens import DeviceTokens
-from mini_infer.engine.dspark.spec import (
-    DSparkSpec,
-    DSparkStats,
-    SpecDecodeState,
-    context_window,
-    verify_block,
-)
+from mini_infer.engine.dspark.spec import DSparkSpec
 from mini_infer.engine.model_runner import ModelRunner
+from mini_infer.engine.proposer import DraftProposer, DraftState, verify_proposal
 from mini_infer.engine.sampler import sample, sample_batch, sample_tokens
 from mini_infer.engine.stop_sequences import StopSequenceMatcher
 from mini_infer.engine.tokenizer import TextStream, Tokenizer
@@ -173,26 +168,35 @@ class ContinuousScheduler:
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         trace_out: str | None = None,
         dspark: DSparkSpec | None = None,
+        proposer: DraftProposer | None = None,
         async_sampling: bool | None = None,
     ) -> None:
+        if dspark is not None and proposer is not None:
+            raise ValueError("pass either dspark or proposer, not both")
+        active_proposer: DraftProposer | None = dspark if dspark is not None else proposer
         # Prefix-cache hits skip the forward, so they give no tapped hidden
-        # states, and the short context breaks (INV). See ADR-031.
-        if dspark is not None and runner.block_pool.prefix_cache is not None:
+        # states for proposers that depend on taps (such as DSpark; ADR-031).
+        if (
+            active_proposer is not None
+            and active_proposer.requires_hidden_state_taps
+            and runner.block_pool.prefix_cache is not None
+        ):
             raise ValueError(
-                "DSpark speculative decoding cannot run with a prefix cache: "
+                "speculative decoding with hidden-state taps cannot run with a prefix cache: "
                 "cached prompt positions never produce the tapped hidden states "
                 "the drafter needs. Construct the runner with prefix_cache=False."
             )
-        # Without this guard, the first speculating forward raises a TypeError
-        # that kills the engine thread and every in-flight request.
-        if dspark is not None and not runner.supports_hidden_state_taps:
+        if (
+            active_proposer is not None
+            and active_proposer.requires_hidden_state_taps
+            and not runner.supports_hidden_state_taps
+        ):
             raise ValueError(
-                f"DSpark speculative decoding needs a target whose forward accepts "
-                f"tap_layers/hidden_state_sink; {type(runner).__name__}'s model does not. "
-                "Qwen3 is the family that supports it today."
+                f"speculative decoding with hidden-state taps needs a target whose forward "
+                f"accepts tap_layers/hidden_state_sink; {type(runner).__name__} does not."
             )
         self._runner = runner
-        self._dspark = dspark
+        self._proposer = active_proposer
         self._max_concurrent = max_concurrent
         self._decode_headroom = decode_headroom_blocks
         self._chunk_size = chunk_size
@@ -706,10 +710,10 @@ class ContinuousScheduler:
             )
             required_blocks = plain_blocks
             if running.spec is not None:
-                assert self._dspark is not None
+                assert self._proposer is not None
                 # Truncation frees the rejected positions of each round, so only
                 # the verify window in flight needs extra blocks. See ADR-031.
-                spec_blocks = math.ceil((self._dspark.block_size + 1) / block_size) + 1
+                spec_blocks = math.ceil((self._proposer.max_draft_tokens + 1) / block_size) + 1
                 if plain_blocks + spec_blocks > block_pool.num_blocks:
                     # Speculation must never refuse a request that the plain path can serve.
                     logger.info(
@@ -764,34 +768,11 @@ class ContinuousScheduler:
             self._running.append(running)
             seated += 1
 
-    def _spec_state_for(self, running: RunningRequest) -> SpecDecodeState | None:
-        """Decide at admission whether this request speculates. None means plain.
-
-        A request with top-k or top-p runs plain, because the spec path applies
-        temperature only, not the filter. A prompt over `max_spec_prompt_tokens`
-        runs plain, because its injected context grows with the prompt outside
-        the block pool. Both log at INFO: they change latency, not output.
-        """
-        if self._dspark is None:
+    def _spec_state_for(self, running: RunningRequest) -> DraftState | None:
+        """Decide at admission whether this request speculates. None means plain."""
+        if self._proposer is None:
             return None
-        params = running.request.sampling_params
-        if params.top_k > 0 or params.top_p < 1.0 or params.logits_processors:
-            logger.info(
-                "request not speculating: top_k=%d top_p=%.3f logits_processors=%d "
-                "need the plain sampling path",
-                params.top_k,
-                params.top_p,
-                len(params.logits_processors),
-            )
-            return None
-        if len(running.prompt_token_ids) > self._dspark.max_spec_prompt_tokens:
-            logger.info(
-                "request not speculating: prompt length %d exceeds max_spec_prompt_tokens=%d",
-                len(running.prompt_token_ids),
-                self._dspark.max_spec_prompt_tokens,
-            )
-            return None
-        return SpecDecodeState(draft_cache=self._dspark.new_draft_cache(), stats=DSparkStats())
+        return self._proposer.init_state(running.prompt_token_ids, running.request.sampling_params)
 
     def _sample_decoders(self) -> dict[int, list[int]]:
         """Sample the next token for each DECODING request and emit it.
@@ -901,9 +882,9 @@ class ContinuousScheduler:
         clamped drafted block. A request with no anchor yet (prefill ended last
         step) samples and emits its anchor like a plain decoder, then drafts in
         the same step. A retry after a recoverable OOM reuses its proposal,
-        because a second draft folds the context in twice and breaks (INV).
+        because a second draft breaks stateful proposers such as DSpark.
         """
-        if self._dspark is None:
+        if self._proposer is None:
             return {}
         out: dict[int, list[int]] = {}
         tokenizer = self._runner.tokenizer
@@ -915,14 +896,7 @@ class ContinuousScheduler:
             assert req.batch_idx is not None
 
             if spec.anchor is None:
-                # The tapped rows of the prompt chunks become the round-1 context.
-                assert spec.context_parts, "spec request reached DECODING with no tapped context"
-                spec.context = (
-                    torch.cat(spec.context_parts, dim=1)
-                    if len(spec.context_parts) > 1
-                    else spec.context_parts[0]
-                )
-                spec.context_parts.clear()
+                self._proposer.on_prefill_done(spec)
 
                 assert req.last_logits is not None
                 anchor = sample(
@@ -943,39 +917,33 @@ class ContinuousScheduler:
                 spec.anchor = anchor
                 spec.start = self._batched_cache.seq_lens_list()[req.batch_idx]
 
-            assert spec.start is not None and spec.context is not None
-            assert spec.anchor is not None
+            assert spec.start is not None and spec.anchor is not None
             target_len = self._batched_cache.seq_lens_list()[req.batch_idx]
             assert spec.start == target_len, (
                 f"spec.start={spec.start} disagrees with target slot length {target_len}"
             )
 
             if not (spec.drafted_for_start == spec.start and spec.offered is not None):
-                # The drafter's RoPE uses an unsliced cos/sin table, so (INV) is a
-                # precondition of drafting. On the reuse path the fold into the
-                # draft cache already happened, so the check lives only here.
-                # A violation fails later with no recovery.
-                assert target_len == spec.draft_cache.get_seq_length() + spec.context.shape[1], (
-                    f"(INV) target_slot_seq_len={target_len} != "
-                    f"draft_cache_len={spec.draft_cache.get_seq_length()} + "
-                    f"context_rows={spec.context.shape[1]}"
-                )
                 room = req.request.max_tokens - len(req.tokens_generated)
-                offered, confidence, draft_probs = self._dspark.propose(
+                max_draft = max(0, room - 1)
+                proposal = self._proposer.draft(
+                    spec,
+                    prompt_token_ids=req.prompt_token_ids,
+                    generated_ids=req.tokens_generated,
                     anchor=spec.anchor,
-                    context=spec.context,
                     start=spec.start,
-                    draft_cache=spec.draft_cache,
+                    max_draft=max_draft,
                     temperature=req.request.sampling_params.temperature,
                 )
                 # Clamp so the verify forward appends no K/V that cannot commit.
                 # The bonus token takes one place of `room`.
-                spec.offered = offered[: max(0, room - 1)]
-                spec.room_clamped = len(spec.offered) < len(offered)
-                spec.confidence = confidence
-                spec.draft_probs = draft_probs
+                spec.offered = proposal.tokens[:max_draft]
+                spec.room_clamped = len(spec.offered) < len(proposal.tokens)
+                spec.confidence = proposal.confidence
+                spec.draft_probs = proposal.draft_probs
                 spec.drafted_for_start = spec.start
-                spec.stats.n_drafter_forwards += 1
+                if proposal.ran_drafter_forward:
+                    spec.stats.n_drafter_forwards += 1
 
             assert spec.offered is not None
             out[id(req)] = [spec.anchor, *spec.offered]
@@ -1034,22 +1002,28 @@ class ContinuousScheduler:
                 cu_seqlens_q.append(cu_seqlens_q[-1] + len(next_tokens))
                 position_offsets.append(cache_seq_lens[req.batch_idx])
 
-        # Tap hidden states only when a request speculates. The sink covers every
-        # request's rows. With no speculator, no tap kwargs go in, so other models
-        # keep working.
+        # Tap hidden states only when a speculating request needs them. Verify
+        # steps also need all rows of `packed_logits`, not just the last rows.
         sink: dict[int, torch.Tensor] | None = None
         self._pre_forward_seq_lens = cache_seq_lens
-        if self._dspark is not None and any(r.spec is not None for r in alive):
+        needs_taps = (
+            self._proposer is not None
+            and self._proposer.requires_hidden_state_taps
+            and any(r.spec is not None for r in alive)
+        )
+        needs_all_rows = any(r.spec is not None and r.spec.offered is not None for r in alive)
+        if needs_taps:
             sink = {}
+            assert self._proposer is not None
             packed_logits = self._runner.forward_step_packed(
                 self._batched_cache,
                 packed_input_ids,
                 cu_seqlens_q,
                 position_offsets,
-                tap_layers=self._dspark.tap_layers,
+                tap_layers=self._proposer.tap_layers,
                 hidden_state_sink=sink,
             )
-        elif self._last_rows_only:
+        elif self._last_rows_only and not needs_all_rows:
             packed_logits = self._runner.forward_step_packed(
                 self._batched_cache,
                 packed_input_ids,
@@ -1066,7 +1040,7 @@ class ContinuousScheduler:
         self._pre_forward_seq_lens = None
         # The row boundaries of `packed_logits`: one row per request when the
         # runner returned the last rows only, else the query boundaries.
-        if sink is None and self._last_rows_only:
+        if not needs_taps and not needs_all_rows and self._last_rows_only:
             logit_rows = list(range(len(alive) + 1))
         else:
             logit_rows = cu_seqlens_q
@@ -1078,16 +1052,12 @@ class ContinuousScheduler:
                 tokens_added = cu_seqlens_q[index + 1] - cu_seqlens_q[index]
                 req.tokens_prefilled += tokens_added
                 if req.spec is not None:
-                    # `context_window` clones the rows, so they do not pin the
-                    # whole packed activation.
-                    assert sink is not None and self._dspark is not None
-                    req.spec.context_parts.append(
-                        context_window(
-                            sink,
-                            self._dspark.ordered_taps,
-                            cu_seqlens_q[index],
-                            cu_seqlens_q[index + 1],
-                        )
+                    assert self._proposer is not None
+                    self._proposer.on_prefill_chunk(
+                        req.spec,
+                        sink,
+                        cu_seqlens_q[index],
+                        cu_seqlens_q[index + 1],
                     )
                 if req.tokens_prefilled == len(req.prompt_token_ids):
                     req.state = RequestState.DECODING
@@ -1118,14 +1088,14 @@ class ContinuousScheduler:
         garbage. Unlike `run_greedy`, the scheduler does not emit EOS. Like it,
         the scheduler clamps the commit to `max_tokens`.
         """
-        if self._dspark is None:
+        if self._proposer is None:
             return
         tokenizer = self._runner.tokenizer
         for index, req in enumerate(alive):
             spec = req.spec
             if spec is None or spec.offered is None:
                 continue
-            assert spec.start is not None and spec.draft_probs is not None
+            assert spec.start is not None
             assert req.batch_idx is not None and self._batched_cache is not None
 
             lo = cu_seqlens_q[index]
@@ -1137,7 +1107,7 @@ class ContinuousScheduler:
             )
             window = packed_logits[:, lo : lo + width, :]
 
-            accepted, bonus = verify_block(
+            accepted, bonus = verify_proposal(
                 window,
                 offered=spec.offered,
                 draft_probs=spec.draft_probs,
@@ -1181,10 +1151,14 @@ class ContinuousScheduler:
             new_start = spec.start + len(emitted)
             self._batched_cache.truncate_to(req.batch_idx, new_start)
 
-            # The next context is the committed rows only (anchor plus accepted).
-            # It REPLACES the old context, as in `deepspec`.
-            assert sink is not None and self._dspark is not None
-            spec.context = context_window(sink, self._dspark.ordered_taps, lo, lo + accepted + 1)
+            self._proposer.on_verify(
+                spec,
+                accepted=accepted,
+                bonus=bonus,
+                new_start=new_start,
+                sink=sink,
+                lo=lo,
+            )
             spec.anchor = bonus
             spec.start = new_start
             spec.offered = None
@@ -1239,8 +1213,8 @@ class ContinuousScheduler:
             if remainder:
                 self._emit(req, GenerationStep(text=remainder, num_tokens=0))
         if req.spec is not None:
-            assert self._dspark is not None
-            req.spec_summary = req.spec.stats.summary(self._dspark.block_size)
+            assert self._proposer is not None
+            req.spec_summary = req.spec.stats.summary(self._proposer.max_draft_tokens)
         req.finish_reason = reason
         req.state = RequestState.DONE
         terminal = GenerationStep(text="", finish_reason=reason)
