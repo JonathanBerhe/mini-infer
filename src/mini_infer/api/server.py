@@ -239,9 +239,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     scheduler.start()
     app.state.scheduler = scheduler
     app.state.served_model_name = served_model_name
-    if _GRAMMAR_BACKEND != "off":
+    # A scheduler without a tokenizer (such as a test double) serves no
+    # `response_format` constraints.
+    scheduler_tokenizer = getattr(scheduler, "tokenizer", None)
+    if _GRAMMAR_BACKEND != "off" and scheduler_tokenizer is not None:
         app.state.response_format_resolver = make_response_format_resolver(
-            scheduler.tokenizer,
+            scheduler_tokenizer,
             backend=_GRAMMAR_BACKEND,  # type: ignore[arg-type]
         )
     else:
