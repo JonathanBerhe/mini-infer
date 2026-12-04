@@ -26,7 +26,6 @@ from typing import Any, Protocol, runtime_checkable
 import torch
 from torch import nn
 
-from mini_infer.cache.state_cache import StateCache
 from mini_infer.cache.state_prefix_cache import StatePrefixCache
 from mini_infer.engine.sampler import SamplingParams, sample
 from mini_infer.engine.tokenizer import Tokenizer
@@ -72,48 +71,76 @@ def prefill_with_prefix_cache(
     model: StateCacheModelLike,
     prompt_ids: list[int],
     *,
-    state_cache: StateCache,
+    state_cache: Any,
     prefix_cache: StatePrefixCache,
     device: str,
 ) -> torch.Tensor:
     """Populate a fresh B=1 `state_cache` to the post-prompt state, reusing a
     cached prefix when one exists, and return the logits that predict the first
-    token after the prompt. The full prompt's end state is snapshotted into
-    `prefix_cache` for future reuse.
+    token after the prompt.
 
-    Three paths, all producing identical state for the same prompt (sharing
-    changes only the work done, not the math):
-      - exact-length hit: restore the snapshot; its stored logits are the answer.
-      - prefix hit: restore the shared prefix, replay only the suffix token by
-        token.
-      - miss: a normal full prefill.
-
-    Shared by the single-request generator (`generate_ids_prefix_cached`) and the
-    continuous-batching scheduler's per-slot prefill, which both prefill into a
-    B=1 cache before reading row 0.
+    When `prefix_cache.checkpoint_interval` is set, intermediate prefix
+    boundaries at every multiple of `checkpoint_interval` are also snapshotted
+    so prompts sharing an arbitrary prefix reuse the cached recurrent and KV
+    state even when that prefix was never sent alone.
     """
     prompt_len = len(prompt_ids)
+    interval = prefix_cache.checkpoint_interval
     matched_len, snapshot = prefix_cache.match(prompt_ids)
     if snapshot is not None and matched_len == prompt_len:
         StatePrefixCache.restore_into(snapshot, state_cache)
-        next_logits = snapshot.next_logits
-    elif snapshot is not None and matched_len > 0:
-        # Restore the shared prefix, then replay only the suffix. The range is
-        # non-empty here, so step_logits is set at least once.
+        return snapshot.next_logits
+
+    if snapshot is not None and matched_len > 0:
         StatePrefixCache.restore_into(snapshot, state_cache)
-        step_logits = None
+        start = matched_len
+        step_logits: torch.Tensor | None = None
         with torch.inference_mode():
-            for position in range(matched_len, prompt_len):
+            for position in range(start, prompt_len):
                 step_logits = model.forward_decode_with_cache(
                     torch.tensor([[prompt_ids[position]]], device=device, dtype=torch.long),
                     start_pos=state_cache.start_pos,
                     state_cache=state_cache,
                 )
                 state_cache.advance_start_pos(1)
+                done = position + 1
+                if interval is not None and done < prompt_len and done % interval == 0:
+                    prefix_cache.insert(
+                        prompt_ids[:done],
+                        StatePrefixCache.snapshot_from_cache(state_cache, step_logits[0, -1, :]),
+                    )
+        assert step_logits is not None
+        next_logits = step_logits[0, -1, :]
+    elif interval is not None and prompt_len > interval:
+        # Prefill the first block in one call, checkpoint it, then advance
+        # through the tail and checkpoint each subsequent multiple of `interval`.
+        with torch.inference_mode():
+            first_logits = model.forward_prefill_with_cache(
+                torch.tensor([prompt_ids[:interval]], device=device, dtype=torch.long),
+                state_cache=state_cache,
+            )
+            state_cache.advance_start_pos(interval)
+            prefix_cache.insert(
+                prompt_ids[:interval],
+                StatePrefixCache.snapshot_from_cache(state_cache, first_logits[0, -1, :]),
+            )
+            step_logits = None
+            for position in range(interval, prompt_len):
+                step_logits = model.forward_decode_with_cache(
+                    torch.tensor([[prompt_ids[position]]], device=device, dtype=torch.long),
+                    start_pos=state_cache.start_pos,
+                    state_cache=state_cache,
+                )
+                state_cache.advance_start_pos(1)
+                done = position + 1
+                if done < prompt_len and done % interval == 0:
+                    prefix_cache.insert(
+                        prompt_ids[:done],
+                        StatePrefixCache.snapshot_from_cache(state_cache, step_logits[0, -1, :]),
+                    )
         assert step_logits is not None
         next_logits = step_logits[0, -1, :]
     else:
-        # Miss: full prefill, exactly like a fresh generate.
         with torch.inference_mode():
             prefill_logits = model.forward_prefill_with_cache(
                 torch.tensor([prompt_ids], device=device, dtype=torch.long),

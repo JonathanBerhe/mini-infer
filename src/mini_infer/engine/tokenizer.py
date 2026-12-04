@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -109,6 +109,39 @@ class Tokenizer:
     def has_chat_template(self) -> bool:
         return getattr(self._tokenizer, "chat_template", None) is not None
 
+    def encode_messages(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        enable_thinking: bool | None = None,
+    ) -> list[int]:
+        """Encode a list of chat messages with the tokenizer chat template.
+
+        Each message maps `"role"` and `"content"` to strings. This method adds
+        the assistant generation prompt and raises `ValueError` when the
+        tokenizer has no `chat_template`.
+        """
+        if not self.has_chat_template():
+            raise ValueError("tokenizer has no chat_template; use encode() instead")
+        kwargs: dict[str, object] = {}
+        if enable_thinking is not None:
+            kwargs["enable_thinking"] = enable_thinking
+        out = self._tokenizer.apply_chat_template(
+            [dict(message) for message in messages],
+            tokenize=True,
+            add_generation_prompt=True,
+            **kwargs,
+        )
+        # transformers 5.x returns a BatchEncoding here, not the flat id list
+        # older versions returned; iterating the mapping yields its KEYS, so
+        # unwrap explicitly rather than trusting the return shape.
+        if hasattr(out, "input_ids") or isinstance(out, dict):
+            out = out["input_ids"]
+        # A batched call would nest one list per conversation; we pass one.
+        if out and isinstance(out[0], list):
+            out = out[0]
+        return [int(t) for t in out]
+
     def encode_chat(self, user_message: str, *, enable_thinking: bool | None = None) -> list[int]:
         """Encode a single user turn through the model's own chat template.
 
@@ -131,26 +164,30 @@ class Tokenizer:
         template's own default rather than to `False`, so the choice stays
         explicit at the call site.
         """
+        return self.encode_messages(
+            [{"role": "user", "content": user_message}],
+            enable_thinking=enable_thinking,
+        )
+
+    def render_messages(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        enable_thinking: bool | None = None,
+    ) -> str:
+        """Render a list of chat messages to text with the chat template."""
         if not self.has_chat_template():
-            raise ValueError("tokenizer has no chat_template; use encode() instead")
+            raise ValueError("tokenizer has no chat_template; use the raw text instead")
         kwargs: dict[str, object] = {}
         if enable_thinking is not None:
             kwargs["enable_thinking"] = enable_thinking
         out = self._tokenizer.apply_chat_template(
-            [{"role": "user", "content": user_message}],
-            tokenize=True,
+            [dict(message) for message in messages],
+            tokenize=False,
             add_generation_prompt=True,
             **kwargs,
         )
-        # transformers 5.x returns a BatchEncoding here, not the flat id list
-        # older versions returned; iterating the mapping yields its KEYS, so
-        # unwrap explicitly rather than trusting the return shape.
-        if hasattr(out, "input_ids") or isinstance(out, dict):
-            out = out["input_ids"]
-        # A batched call would nest one list per conversation; we pass one.
-        if out and isinstance(out[0], list):
-            out = out[0]
-        return [int(t) for t in out]
+        return str(out)
 
     def render_chat(self, user_message: str, *, enable_thinking: bool | None = None) -> str:
         """Render the same single user turn as `encode_chat`, but as text, not ids.
@@ -161,18 +198,10 @@ class Tokenizer:
         special-token strings of the template back into the same ids and adds
         no extra BOS. A caller that relies on the match must assert it.
         """
-        if not self.has_chat_template():
-            raise ValueError("tokenizer has no chat_template; use the raw text instead")
-        kwargs: dict[str, object] = {}
-        if enable_thinking is not None:
-            kwargs["enable_thinking"] = enable_thinking
-        out = self._tokenizer.apply_chat_template(
+        return self.render_messages(
             [{"role": "user", "content": user_message}],
-            tokenize=False,
-            add_generation_prompt=True,
-            **kwargs,
+            enable_thinking=enable_thinking,
         )
-        return str(out)
 
     @property
     def eos_token_id(self) -> int:

@@ -53,6 +53,7 @@ from mini_infer.engine.state_cache_generator import (
     StateCacheGenerator,
     prefill_with_prefix_cache,
 )
+from mini_infer.engine.stop_sequences import StopSequenceMatcher
 from mini_infer.engine.tpu_compiled_state_decode import (
     TpuCompiledStateDecode,
     supports_tpu_compiled_state_decode,
@@ -189,6 +190,11 @@ class StateCacheContinuousScheduler:
             self._stopping = False
 
     @property
+    def tokenizer(self) -> Any:
+        """Return the tokenizer of the underlying generator."""
+        return self._generator.tokenizer
+
+    @property
     def is_running(self) -> bool:
         """Whether the engine thread is alive, so False after a crash."""
         return self._thread is not None and self._thread.is_alive()
@@ -265,7 +271,12 @@ class StateCacheContinuousScheduler:
 
     def _prefill_into_slot(self, running: RunningRequest, slot_idx: int) -> None:
         tokenizer = self._generator.tokenizer
-        running.prompt_token_ids = tokenizer.encode(running.request.prompt)
+        if running.request.prompt_token_ids is not None:
+            running.prompt_token_ids = list(running.request.prompt_token_ids)
+        else:
+            running.prompt_token_ids = tokenizer.encode(running.request.prompt)
+        if running.request.sampling_params.stop:
+            running.stop_matcher = StopSequenceMatcher(running.request.sampling_params.stop)
         prompt_ids = running.prompt_token_ids
         if not prompt_ids:
             self._finish(running, "stop")
@@ -292,7 +303,7 @@ class StateCacheContinuousScheduler:
                 prefix_cache=self._prefix_cache,
                 device=self._device,
             )
-            first_token = sample(next_logits, params)
+            first_token = sample(next_logits, params, generated_ids=())
         else:
             input_ids = torch.tensor([prompt_ids], device=self._device, dtype=torch.long)
             with torch.inference_mode():
@@ -303,7 +314,7 @@ class StateCacheContinuousScheduler:
                     )
                 else:
                     logits = self._model.forward_prefill_with_cache(input_ids, state_cache=temp)
-                first_token = sample(logits[0, -1, :], params)
+                first_token = sample(logits[0, -1, :], params, generated_ids=())
         self._copy_row(temp, src=0, dst=slot_idx)
         self._slots[slot_idx] = _Slot(
             request=running, position=len(prompt_ids), next_token=first_token
@@ -338,7 +349,14 @@ class StateCacheContinuousScheduler:
             current_text = tokenizer.decode(request.tokens_generated)
             delta = current_text[len(request.last_text) :]
             request.last_text = current_text
+            stopped = False
+            if request.stop_matcher is not None:
+                delta, stopped = request.stop_matcher.push(delta)
             self._emit(request, GenerationStep(text=delta, num_tokens=1))
+            if stopped:
+                self._finish(request, "stop")
+                self._slots[slot_idx] = None
+                continue
             if len(request.tokens_generated) >= request.request.max_tokens:
                 self._finish(request, "length")
                 self._slots[slot_idx] = None
@@ -371,7 +389,11 @@ class StateCacheContinuousScheduler:
         for slot_idx in decode_slots:
             slot = self._slots[slot_idx]
             assert slot is not None
-            slot.next_token = sample(logits[slot_idx, -1, :], slot.request.request.sampling_params)
+            slot.next_token = sample(
+                logits[slot_idx, -1, :],
+                slot.request.request.sampling_params,
+                generated_ids=slot.request.tokens_generated,
+            )
             slot.position += 1
 
     def _emit(self, running: RunningRequest, step: GenerationStep) -> None:
@@ -384,6 +406,10 @@ class StateCacheContinuousScheduler:
                 running.output_queue.put_nowait(step)
 
     def _finish(self, running: RunningRequest, reason: FinishReason) -> None:
+        if running.stop_matcher is not None:
+            remainder = running.stop_matcher.flush()
+            if remainder:
+                self._emit(running, GenerationStep(text=remainder, num_tokens=0))
         running.finish_reason = reason
         terminal = GenerationStep(text="", finish_reason=reason)
         try:

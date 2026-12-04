@@ -25,11 +25,21 @@ plain `model.load_state_dict` path.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
 import torch
+from safetensors import safe_open
 from torch import nn
 
 from mini_infer.distributed.embedding import VocabParallelEmbedding
-from mini_infer.distributed.linear import ColumnParallelLinear, RowParallelLinear
+from mini_infer.distributed.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 
 # `mini_infer.models.deepseek_v4` cannot be imported at module-load time
 # without inducing a circular import — `deepseek_v4.py` imports this
@@ -209,4 +219,285 @@ def load_state_dict_with_tp(
         name for name, param in model.named_parameters() if id(param) not in loaded_param_ids
     }
     unexpected = set(full_state_dict.keys()) - consumed
+    return missing, unexpected
+
+
+def _resolve_safetensors_shards(checkpoint_dir: Path) -> list[Path]:
+    """Return sorted shard paths for a local safetensors directory."""
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    if index_path.exists():
+        with index_path.open() as handle:
+            weight_map = json.load(handle)["weight_map"]
+        return [checkpoint_dir / name for name in sorted(set(weight_map.values()))]
+    single_file = checkpoint_dir / "model.safetensors"
+    if single_file.exists():
+        return [single_file]
+    raise FileNotFoundError(
+        f"no model.safetensors or model.safetensors.index.json under {checkpoint_dir}"
+    )
+
+
+def _slice_tp_tensor(
+    parent_module: nn.Module,
+    attr_name: str,
+    tensor_slice: Any,
+) -> torch.Tensor | None:
+    """Slice only this rank's share from a safetensors slice handle.
+
+    Returns None when `parent_module` is not a sharded TP linear or embedding
+    layer. Reading through `get_slice` avoids materializing the full unsharded
+    weight tensor in CPU RAM.
+    """
+    shape = tuple(int(dim) for dim in tensor_slice.get_shape())
+
+    if isinstance(parent_module, QKVParallelLinear):
+        if attr_name == "weight":
+            expected = (parent_module.out_features, parent_module.in_features)
+            if shape != expected:
+                raise ValueError(f"full_weight shape {shape} does not match expected {expected}")
+            if parent_module.world_size == 1:
+                result: torch.Tensor = tensor_slice[:, :]
+                return result
+            parts: list[torch.Tensor] = []
+            offset = 0
+            for full_size, per_rank in zip(
+                (parent_module.q_size, parent_module.kv_size, parent_module.kv_size),
+                parent_module.split_sizes,
+                strict=False,
+            ):
+                start = offset + parent_module.rank * per_rank
+                parts.append(tensor_slice[start : start + per_rank, :])
+                offset += full_size
+            return torch.cat(parts, dim=0)
+        if attr_name == "bias":
+            if parent_module.bias is None:
+                raise ValueError("bias provided for layer constructed with bias=False")
+            expected_bias = (parent_module.out_features,)
+            if shape != expected_bias:
+                raise ValueError(f"full_bias shape {shape} does not match expected {expected_bias}")
+            if parent_module.world_size == 1:
+                bias_result: torch.Tensor = tensor_slice[:]
+                return bias_result
+            bias_parts: list[torch.Tensor] = []
+            offset = 0
+            for full_size, per_rank in zip(
+                (parent_module.q_size, parent_module.kv_size, parent_module.kv_size),
+                parent_module.split_sizes,
+                strict=False,
+            ):
+                start = offset + parent_module.rank * per_rank
+                bias_parts.append(tensor_slice[start : start + per_rank])
+                offset += full_size
+            return torch.cat(bias_parts, dim=0)
+        return None
+
+    if isinstance(parent_module, ColumnParallelLinear):
+        start = parent_module.rank * parent_module.out_features_per_rank
+        end = start + parent_module.out_features_per_rank
+        if attr_name == "weight":
+            expected = (parent_module.out_features, parent_module.in_features)
+            if shape != expected:
+                raise ValueError(f"full_weight shape {shape} does not match expected {expected}")
+            col_weight: torch.Tensor = tensor_slice[start:end, :]
+            return col_weight
+        if attr_name == "bias":
+            if parent_module.bias is None:
+                raise ValueError("bias provided for layer constructed with bias=False")
+            expected_bias = (parent_module.out_features,)
+            if shape != expected_bias:
+                raise ValueError(f"full_bias shape {shape} does not match expected {expected_bias}")
+            col_bias: torch.Tensor = tensor_slice[start:end]
+            return col_bias
+        return None
+
+    if isinstance(parent_module, RowParallelLinear):
+        start = parent_module.rank * parent_module.in_features_per_rank
+        end = start + parent_module.in_features_per_rank
+        if attr_name == "weight":
+            expected = (parent_module.out_features, parent_module.in_features)
+            if shape != expected:
+                raise ValueError(f"full_weight shape {shape} does not match expected {expected}")
+            row_weight: torch.Tensor = tensor_slice[:, start:end]
+            return row_weight
+        if attr_name == "bias":
+            if parent_module.bias is None:
+                raise ValueError("bias provided for layer constructed with bias=False")
+            expected_bias = (parent_module.out_features,)
+            if shape != expected_bias:
+                raise ValueError(f"full_bias shape {shape} does not match expected {expected_bias}")
+            row_bias: torch.Tensor = tensor_slice[:]
+            return row_bias
+        return None
+
+    if isinstance(parent_module, VocabParallelEmbedding):
+        if attr_name == "weight":
+            expected = (parent_module.vocab_size, parent_module.hidden_size)
+            if shape != expected:
+                raise ValueError(f"full_weight shape {shape} does not match expected {expected}")
+            emb_weight: torch.Tensor = tensor_slice[
+                parent_module.vocab_start : parent_module.vocab_end, :
+            ]
+            return emb_weight
+        return None
+
+    return None
+
+
+def _build_tied_param_aliases(model: nn.Module) -> dict[int, list[tuple[nn.Module, str]]]:
+    """Map each parameter id to every `(parent_module, attr_name)` that points to it."""
+    aliases: dict[int, list[tuple[nn.Module, str]]] = {}
+    for full_name, param in model.named_parameters(remove_duplicate=False):
+        parent, attr = _find_parent_and_attr(model, full_name)
+        aliases.setdefault(id(param), []).append((parent, attr))
+    return aliases
+
+
+def _maybe_cast_meta(tensor: torch.Tensor, dtype: torch.dtype | None) -> torch.Tensor:
+    """Cast standard floating tensors to `dtype` when requested."""
+    if dtype is None or tensor.dtype == dtype:
+        return tensor
+    if tensor.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return tensor.to(dtype=dtype)
+    return tensor
+
+
+def _assign_local_parameter(
+    parent_module: nn.Module,
+    attr_name: str,
+    local_tensor: torch.Tensor,
+    *,
+    device_obj: torch.device | None,
+    dtype: torch.dtype | None,
+    tied_aliases: dict[int, list[tuple[nn.Module, str]]],
+) -> int:
+    """Copy or replace one parameter on `parent_module` and return its new id."""
+    param = getattr(parent_module, attr_name)
+    assert isinstance(param, torch.Tensor)
+    if param.is_meta:
+        old_id = id(param)
+        prepared = _maybe_cast_meta(local_tensor, dtype).contiguous()
+        if device_obj is not None:
+            prepared = prepared.to(device=device_obj)
+        new_param = nn.Parameter(prepared, requires_grad=False)
+        targets = tied_aliases.pop(old_id, [(parent_module, attr_name)])
+        for target_parent, target_attr in targets:
+            setattr(target_parent, target_attr, new_param)
+        tied_aliases[id(new_param)] = targets
+        return id(new_param)
+
+    prepared = local_tensor.to(dtype=param.dtype).contiguous()
+    with torch.no_grad():
+        param.copy_(prepared)
+    return id(param)
+
+
+def load_safetensors_streaming_with_tp(
+    model: nn.Module,
+    checkpoint_dir: str | Path,
+    *,
+    target_device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+    key_map: Callable[[str], str | None] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Load a local safetensors checkpoint shard by shard with per-rank TP slicing.
+
+    Opens one shard file at a time with `safetensors.safe_open`. For TP-sharded
+    layers (`ColumnParallelLinear`, `QKVParallelLinear`, `RowParallelLinear`,
+    and `VocabParallelEmbedding`), reads only this rank's slice via `get_slice`
+    so the full unsharded weight tensor never materializes in host RAM.
+
+    Returns `(missing, unexpected)` matching `load_state_dict_with_tp`.
+    """
+    from mini_infer.models.deepseek_v4.grouped_output import GroupedOutputProjection
+    from mini_infer.models.deepseek_v4.sink import AttentionSink
+
+    ckpt_path = Path(checkpoint_dir)
+    shard_paths = _resolve_safetensors_shards(ckpt_path)
+    device_obj = torch.device(target_device) if target_device is not None else None
+    tied_aliases = _build_tied_param_aliases(model)
+
+    def _to_target(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.to(device=device_obj) if device_obj is not None else tensor
+
+    all_mapped_keys: set[str] = set()
+    consumed: set[str] = set()
+    loaded_param_ids: set[int] = set()
+
+    for shard_path in shard_paths:
+        with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+            for raw_key in sorted(handle.keys()):
+                sd_key = key_map(raw_key) if key_map is not None else raw_key
+                if sd_key is None:
+                    continue
+                all_mapped_keys.add(sd_key)
+
+                try:
+                    parent_module, attr_name = _find_parent_and_attr(model, sd_key)
+                except AttributeError:
+                    continue
+                param = getattr(parent_module, attr_name, None)
+                if param is None or not isinstance(param, torch.Tensor):
+                    continue
+
+                tp_local = _slice_tp_tensor(parent_module, attr_name, handle.get_slice(raw_key))
+                if tp_local is not None:
+                    new_id = _assign_local_parameter(
+                        parent_module,
+                        attr_name,
+                        tp_local,
+                        device_obj=device_obj,
+                        dtype=dtype,
+                        tied_aliases=tied_aliases,
+                    )
+                    loaded_param_ids.add(new_id)
+                    consumed.add(sd_key)
+                    continue
+
+                full_tensor = handle.get_tensor(raw_key)
+                if isinstance(parent_module, AttentionSink) and attr_name == "sink_logits":
+                    parent_module.load_full_logits(full_tensor, target_device=device_obj)
+                    loaded_param_ids.add(id(parent_module.sink_logits))
+                    consumed.add(sd_key)
+                    continue
+                if isinstance(parent_module, GroupedOutputProjection) and attr_name == "wo_a":
+                    parent_module.load_full_wo_a(full_tensor, target_device=device_obj)
+                    loaded_param_ids.add(id(parent_module.wo_a))
+                    consumed.add(sd_key)
+                    continue
+
+                if param.shape != full_tensor.shape:
+                    raise ValueError(
+                        f"shape mismatch loading replicated param {sd_key!r}: "
+                        f"model expects {tuple(param.shape)}, "
+                        f"checkpoint has {tuple(full_tensor.shape)}"
+                    )
+
+                if attr_name in parent_module._buffers:
+                    cast_tensor = full_tensor.to(param.dtype).contiguous()
+                    if param.is_meta:
+                        persistent = attr_name not in parent_module._non_persistent_buffers_set
+                        parent_module.register_buffer(
+                            attr_name, _to_target(cast_tensor), persistent=persistent
+                        )
+                    else:
+                        with torch.no_grad():
+                            param.copy_(cast_tensor)
+                    consumed.add(sd_key)
+                    continue
+
+                new_id = _assign_local_parameter(
+                    parent_module,
+                    attr_name,
+                    full_tensor,
+                    device_obj=device_obj,
+                    dtype=dtype,
+                    tied_aliases=tied_aliases,
+                )
+                loaded_param_ids.add(new_id)
+                consumed.add(sd_key)
+
+    missing = {
+        name for name, param in model.named_parameters() if id(param) not in loaded_param_ids
+    }
+    unexpected = all_mapped_keys - consumed
     return missing, unexpected

@@ -21,8 +21,24 @@ from mini_infer.distributed.comm import (
     barrier,
     broadcast,
 )
+from mini_infer.distributed.context_parallel import (
+    ring_attention_prefill,
+    simulate_ring_attention_prefill,
+)
 from mini_infer.distributed.embedding import VocabParallelEmbedding
+from mini_infer.distributed.expert_parallel import (
+    DispatchedTokens,
+    DispatchState,
+    DpAttentionBatch,
+    ExpertParallelDispatcher,
+    ExpertPartition,
+    pad_dp_hidden_states,
+    simulate_ep_moe,
+    sync_dp_token_counts,
+    unpad_dp_hidden_states,
+)
 from mini_infer.distributed.group import (
+    ParallelTopology,
     destroy_distributed,
     get_rank,
     get_world_size,
@@ -34,10 +50,19 @@ from mini_infer.distributed.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from mini_infer.distributed.loader import load_state_dict_with_tp
+from mini_infer.distributed.loader import (
+    load_safetensors_streaming_with_tp,
+    load_state_dict_with_tp,
+)
 
 __all__ = [
     "ColumnParallelLinear",
+    "DispatchState",
+    "DispatchedTokens",
+    "DpAttentionBatch",
+    "ExpertParallelDispatcher",
+    "ExpertPartition",
+    "ParallelTopology",
     "QKVParallelLinear",
     "RowParallelLinear",
     "VocabParallelEmbedding",
@@ -51,5 +76,12 @@ __all__ = [
     "get_world_size",
     "init_distributed",
     "is_initialized",
+    "load_safetensors_streaming_with_tp",
     "load_state_dict_with_tp",
+    "pad_dp_hidden_states",
+    "ring_attention_prefill",
+    "simulate_ep_moe",
+    "simulate_ring_attention_prefill",
+    "sync_dp_token_counts",
+    "unpad_dp_hidden_states",
 ]
