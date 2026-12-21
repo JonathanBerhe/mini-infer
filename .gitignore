@@ -77,5 +77,6 @@ docs/papers/*.pdf
 # worktree has a symlink here to the main checkout's folder.
 /third_party
 
-# Local Claude Code state
+# Local Claude Code and Antigravity state
 .claude/
+.antigravityignore

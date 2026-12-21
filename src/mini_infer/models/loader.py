@@ -126,17 +126,19 @@ def iter_safetensors_shards(
 
 
 def _shard_paths(local_dir: Path) -> list[Path]:
-    index_path = local_dir / "model.safetensors.index.json"
-    if index_path.exists():
-        with index_path.open() as f:
-            weight_map = json.load(f)["weight_map"]
-        return [local_dir / shard for shard in sorted(set(weight_map.values()))]
-    single_file = local_dir / "model.safetensors"
-    if not single_file.exists():
-        raise FileNotFoundError(
-            f"no model.safetensors or model.safetensors.index.json under {local_dir}"
-        )
-    return [single_file]
+    for index_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        index_path = local_dir / index_name
+        if index_path.exists():
+            with index_path.open() as f:
+                weight_map = json.load(f)["weight_map"]
+            return [local_dir / shard for shard in sorted(set(weight_map.values()))]
+    for single_name in ("model.safetensors", "consolidated.safetensors"):
+        single_file = local_dir / single_name
+        if single_file.exists():
+            return [single_file]
+    raise FileNotFoundError(
+        f"no model.safetensors, consolidated.safetensors, or safetensors index under {local_dir}"
+    )
 
 
 def _iter_bounded_batches(
@@ -178,29 +180,15 @@ def _iter_shard_dicts(
     safetensors_device: str,
     maybe_cast: Callable[[torch.Tensor], torch.Tensor],
 ) -> Iterator[dict[str, torch.Tensor]]:
-    index_path = local_dir / "model.safetensors.index.json"
-    if index_path.exists():
-        with index_path.open() as f:
-            manifest = json.load(f)
-        weight_map = manifest["weight_map"]  # {tensor_name: shard_filename}
-        shards = sorted(set(weight_map.values()))
-        for shard in shards:
-            shard_dict = load_file(str(local_dir / shard), device=safetensors_device)
-            # Cast in place so each source tensor is freed as it is replaced,
-            # and drop the reference after the yield so this shard is gone
-            # before the next one loads. Peak memory stays near one shard.
-            for key, tensor in shard_dict.items():
-                shard_dict[key] = maybe_cast(tensor)
-            yield shard_dict
-            del shard_dict
-    else:
-        single_file = local_dir / "model.safetensors"
-        if not single_file.exists():
-            raise FileNotFoundError(
-                f"no model.safetensors or model.safetensors.index.json under {local_dir}"
-            )
-        loaded = load_file(str(single_file), device=safetensors_device)
-        yield {k: maybe_cast(v) for k, v in loaded.items()}
+    for shard_path in _shard_paths(local_dir):
+        shard_dict = load_file(str(shard_path), device=safetensors_device)
+        # Cast in place so each source tensor is freed as it is replaced,
+        # and drop the reference after the yield so this shard is gone
+        # before the next one loads. Peak memory stays near one shard.
+        for key, tensor in shard_dict.items():
+            shard_dict[key] = maybe_cast(tensor)
+        yield shard_dict
+        del shard_dict
 
 
 def _resolve_local_dir(name_or_path: str) -> Path:

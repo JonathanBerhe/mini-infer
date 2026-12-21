@@ -256,6 +256,94 @@ def test_tpu_compiled_state_decode_kimi_linear_with_static_moe(
     _assert_state_decode_matches_eager(model, vocab_size=cfg.vocab_size)
 
 
+def test_tpu_compiled_state_decode_mistral_large5_with_static_moe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tiny Mistral 5 (GDP-3 + Sparse MQA + Shortcut Latent MoE) matches eager."""
+    from mini_infer.models.blocks.moe import grouped_experts
+    from mini_infer.models.mistral.mistral_large5 import (
+        MistralLarge5Config,
+        MistralLarge5ForCausalLM,
+    )
+
+    monkeypatch.setattr(grouped_experts, "is_tpu_device", lambda _d: True)
+
+    # Nano-style: score bias, unbounded decay, sparse DSA active (max_seq_len=32 > index_topk=4).
+    torch.manual_seed(31)
+    nano_cfg = MistralLarge5Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=48,
+        hybrid_layer_pattern="M-M*EM",
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        linear_decay_lower_bound=None,
+        n_routed_experts=6,
+        num_experts_per_tok=2,
+        moe_intermediate_size=24,
+        moe_latent_size=16,
+        n_shared_experts=1,
+        routed_scaling_factor=3.16,
+        router_bias_space="score",
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=16,
+        residual_in_fp32=False,
+        unemb_logits_in_fp32=True,
+        num_residual_streams=3,
+        wide_residual_max_forget=0.1,
+        tie_word_embeddings=True,
+    )
+    nano_model = MistralLarge5ForCausalLM(nano_cfg)
+    assert supports_tpu_compiled_state_decode(nano_model, "tpu")
+    _assert_state_decode_matches_eager(nano_model, vocab_size=nano_cfg.vocab_size)
+
+    # Flash-style: logit bias, decay clamp -20, fp32 residual, shared DSA indexer F + S.
+    torch.manual_seed(37)
+    flash_cfg = MistralLarge5Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=48,
+        hybrid_layer_pattern="M-*E*E",
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        linear_decay_lower_bound=-20.0,
+        n_routed_experts=6,
+        num_experts_per_tok=2,
+        moe_intermediate_size=24,
+        moe_latent_size=16,
+        n_shared_experts=1,
+        routed_scaling_factor=3.16,
+        router_bias_space="logit",
+        index_topk=4,
+        index_n_heads=2,
+        index_head_dim=16,
+        index_topk_pattern=("D", "F", "S"),
+        residual_in_fp32=True,
+        unemb_logits_in_fp32=True,
+        num_residual_streams=3,
+        wide_residual_max_forget=0.1,
+        tie_word_embeddings=True,
+    )
+    flash_model = MistralLarge5ForCausalLM(flash_cfg)
+    assert supports_tpu_compiled_state_decode(flash_model, "tpu")
+    _assert_state_decode_matches_eager(flash_model, vocab_size=flash_cfg.vocab_size)
+
+
 def test_state_cache_scheduler_validates_tpu_compile_preconditions() -> None:
     """`StateCacheContinuousScheduler(tpu_compile=True)` rejects non-TPU devices."""
     from mini_infer.engine.state_cache_generator import StateCacheGenerator

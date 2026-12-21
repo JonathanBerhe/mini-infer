@@ -83,11 +83,11 @@ def load_model(name: str, *, dtype: torch.dtype, device: str) -> BaseCausalLM:
 
     try:
         hf_config = AutoConfig.from_pretrained(name)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, OSError):
         # Families transformers only knows via trust_remote_code (Kimi
-        # Linear's `kimi_linear` model_type). Rather than executing hub
-        # code for a config, read config.json raw: our `Config.from_hf`
-        # only getattr-reads plain fields, which a namespace satisfies.
+        # Linear) or Mistral native checkpoints that ship `params.json`
+        # without `config.json` (Mistral 5 / NemoChonk). Read the JSON raw:
+        # our `Config.from_hf` only reads plain fields from a namespace.
         hf_config = _raw_config_namespace(name)
     if not hf_config.architectures:
         raise ValueError(f"HF config for {name!r} has no `architectures`; can't dispatch")
@@ -108,52 +108,69 @@ def load_model(name: str, *, dtype: torch.dtype, device: str) -> BaseCausalLM:
     return model
 
 
-def _raw_config_namespace(name: str) -> Any:
-    """A checkpoint's `config.json` as an attribute namespace (no AutoConfig).
+def _read_raw_config_dict(name: str) -> tuple[dict[str, Any], bool]:
+    """Read a checkpoint's `config.json` (or Mistral `params.json`) as a dict.
 
-    Nested dicts (e.g. Kimi's `linear_attn_config`) stay plain dicts, which is
-    what the owned `Config.from_hf` implementations expect. Executes no code
-    from the hub, unlike `trust_remote_code`.
+    Returns `(raw_dict, is_mistral_params)`.
     """
     import json
     from pathlib import Path
-    from types import SimpleNamespace
 
     candidate = Path(name)
     if candidate.is_dir():
         config_path = candidate / "config.json"
-    else:
-        from huggingface_hub import hf_hub_download
+        if config_path.exists():
+            with config_path.open() as config_file:
+                return dict(json.load(config_file)), False
+        params_path = candidate / "params.json"
+        if params_path.exists():
+            with params_path.open() as params_file:
+                return dict(json.load(params_file)), True
+        raise FileNotFoundError(f"no config.json or params.json under {candidate}")
 
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError
+
+    try:
         config_path = Path(hf_hub_download(name, "config.json"))
+    except EntryNotFoundError:
+        params_path = Path(hf_hub_download(name, "params.json"))
+        with params_path.open() as params_file:
+            return dict(json.load(params_file)), True
     with config_path.open() as config_file:
-        raw = json.load(config_file)
+        return dict(json.load(config_file)), False
+
+
+def _infer_mistral_params_architecture(raw: dict[str, Any]) -> list[str]:
+    """Infer the registered architecture name for a native Mistral `params.json`."""
+    if raw.get("hybrid_layer_pattern") and raw.get("gdp"):
+        if raw.get("vision_encoder") or raw.get("multimodal"):
+            return ["MistralLarge5ForConditionalGeneration"]
+        return ["MistralLarge5ForCausalLM"]
+    return []
+
+
+def _raw_config_namespace(name: str) -> Any:
+    """A checkpoint's `config.json` or `params.json` as an attribute namespace.
+
+    Nested dicts stay plain dicts, which the owned `Config.from_hf` methods
+    expect. Runs no remote code from the hub.
+    """
+    from types import SimpleNamespace
+
+    raw, is_params = _read_raw_config_dict(name)
     namespace = SimpleNamespace(**raw)
-    if not hasattr(namespace, "architectures"):
-        namespace.architectures = []
+    if not getattr(namespace, "architectures", None):
+        namespace.architectures = _infer_mistral_params_architecture(raw) if is_params else []
     return namespace
 
 
 def checkpoint_architecture(name: str) -> str | None:
-    """`architectures[0]` straight from a checkpoint's `config.json`.
-
-    Reads the raw file rather than `AutoConfig` so it works for families
-    transformers only knows via `trust_remote_code` (Kimi Linear) and for
-    fallback configs that drop model-specific fields but keep `architectures`.
-    Returns None when the config declares no architectures.
-    """
-    import json
-    from pathlib import Path
-
-    candidate = Path(name)
-    if candidate.is_dir():
-        config_path = candidate / "config.json"
-    else:
-        from huggingface_hub import hf_hub_download
-
-        config_path = Path(hf_hub_download(name, "config.json"))
-    with config_path.open() as config_file:
-        architectures = json.load(config_file).get("architectures") or []
+    """`architectures[0]` from a checkpoint's `config.json` or Mistral `params.json`."""
+    raw, is_params = _read_raw_config_dict(name)
+    architectures = raw.get("architectures") or (
+        _infer_mistral_params_architecture(raw) if is_params else []
+    )
     return str(architectures[0]) if architectures else None
 
 
@@ -192,6 +209,7 @@ def _register_builtin_models() -> None:
     from mini_infer.models.llama import llama as _llama  # noqa: F401
     from mini_infer.models.minimax_m3 import minimax_m3 as _minimax_m3  # noqa: F401
     from mini_infer.models.mistral import mistral as _mistral  # noqa: F401
+    from mini_infer.models.mistral import mistral_large5 as _mistral_large5  # noqa: F401
     from mini_infer.models.mistral import mixtral as _mixtral  # noqa: F401
     from mini_infer.models.nemotron_h import nemotron_h as _nemotron_h  # noqa: F401
     from mini_infer.models.qwen import qwen2 as _qwen2  # noqa: F401

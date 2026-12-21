@@ -19,11 +19,12 @@ ACCEL="${ACCEL:-v5litepod-1}"
 SPOT="${SPOT:-1}"
 NPROC="${NPROC:-1}"
 SCRIPT="${SCRIPT:-scripts/tpu/run_torchtpu_e2e.py}"
+TORCH_SPEC="${TORCH_SPEC:-torch==2.15.0}"
 TIMEOUT_SEC="${TIMEOUT_SEC:-1200}"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 VM_NAME="mini-infer-tpu-${RUN_ID}"
 LOCAL_TRACE_DIR="${LOCAL_TRACE_DIR:-tpu_traces/${RUN_ID}}"
-EXTRA_ARGS="$*"
+EXTRA_ARGS=("$@")
 
 if [[ -n "${ZONE:-}" ]]; then
   ZONES=("$ZONE")
@@ -100,44 +101,57 @@ gcloud compute tpus tpu-vm scp "$TARBALL" "${VM_NAME}:/tmp/mini-infer.tar.gz" \
   --zone="$ZONE"
 
 echo "==> Installing TorchTPU and running E2E parity + profiler (timeout=${TIMEOUT_SEC}s)..."
+REMOTE_INNER='
+  set -euo pipefail
+  TORCH_SPEC="$1"
+  NPROC="$2"
+  SCRIPT="$3"
+  shift 3
+  mkdir -p ~/mini-infer /tmp/tpu_profile
+  tar -xzf /tmp/mini-infer.tar.gz -C ~/mini-infer
+  cd ~/mini-infer
+  if ! command -v uv >/dev/null 2>&1; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+  fi
+  export PATH="$HOME/.local/bin:$PATH"
+  uv venv --python 3.11 .venv
+  source .venv/bin/activate
+  uv pip install torch_tpu "$TORCH_SPEC" --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+  uv pip install jax transformers fastapi uvicorn pydantic safetensors huggingface_hub
+  uv pip install --no-deps -e .
+  set +e
+  if [[ "$NPROC" -gt 1 ]]; then
+    python -m torch.tpu.distributed > /tmp/tpu_dist_env.sh || true
+    cat /tmp/tpu_dist_env.sh
+    set -a
+    source /tmp/tpu_dist_env.sh || true
+    set +a
+    export TORCH_TPU_SPMD_HANDSHAKE_STAGE=COMPILE_STAGE
+    torchrun --nproc_per_node="$NPROC" "$SCRIPT" --profile-dir /tmp/tpu_profile "$@"
+  else
+    python "$SCRIPT" --profile-dir /tmp/tpu_profile "$@"
+  fi
+  RUN_STATUS=$?
+  set -e
+  if [[ -d /tmp/plugins/profile ]]; then
+    cp -r /tmp/plugins/profile /tmp/tpu_profile/xprof_xplanes || true
+  fi
+  tar -czf /tmp/tpu_profile.tar.gz -C /tmp tpu_profile || true
+  exit "$RUN_STATUS"
+'
+printf -v REMOTE_CMD 'timeout %q bash -lc %q _ %q %q %q' \
+  "$TIMEOUT_SEC" "$REMOTE_INNER" "$TORCH_SPEC" "$NPROC" "$SCRIPT"
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  for extra_arg in "${EXTRA_ARGS[@]}"; do
+    printf -v REMOTE_CMD '%s %q' "$REMOTE_CMD" "$extra_arg"
+  done
+fi
+
 SSH_STATUS=0
 gcloud compute tpus tpu-vm ssh "$VM_NAME" \
   --project="$PROJECT" \
   --zone="$ZONE" \
-  --command="timeout ${TIMEOUT_SEC} bash -lc '
-    set -euo pipefail
-    mkdir -p ~/mini-infer /tmp/tpu_profile
-    tar -xzf /tmp/mini-infer.tar.gz -C ~/mini-infer
-    cd ~/mini-infer
-    if ! command -v uv >/dev/null 2>&1; then
-      curl -LsSf https://astral.sh/uv/install.sh | sh
-    fi
-    export PATH=\"\$HOME/.local/bin:\$PATH\"
-    uv venv --python 3.11 .venv
-    source .venv/bin/activate
-    uv pip install torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
-    uv pip install jax transformers fastapi uvicorn pydantic safetensors huggingface_hub
-    uv pip install --no-deps -e .
-    set +e
-    if [[ ${NPROC} -gt 1 ]]; then
-      python -m torch.tpu.distributed > /tmp/tpu_dist_env.sh || true
-      cat /tmp/tpu_dist_env.sh
-      set -a
-      source /tmp/tpu_dist_env.sh || true
-      set +a
-      export TORCH_TPU_SPMD_HANDSHAKE_STAGE=COMPILE_STAGE
-      torchrun --nproc_per_node=${NPROC} ${SCRIPT} --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}
-    else
-      python ${SCRIPT} --profile-dir /tmp/tpu_profile ${EXTRA_ARGS}
-    fi
-    RUN_STATUS=\$?
-    set -e
-    if [[ -d /tmp/plugins/profile ]]; then
-      cp -r /tmp/plugins/profile /tmp/tpu_profile/xprof_xplanes || true
-    fi
-    tar -czf /tmp/tpu_profile.tar.gz -C /tmp tpu_profile || true
-    exit \$RUN_STATUS
-  '" || SSH_STATUS=$?
+  --command="$REMOTE_CMD" || SSH_STATUS=$?
 
 mkdir -p "$LOCAL_TRACE_DIR"
 echo "==> Downloading XProf traces to ${LOCAL_TRACE_DIR}..."

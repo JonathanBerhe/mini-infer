@@ -660,6 +660,50 @@ def main() -> int:
     all_ok &= _bench_state_model("Kimi Linear hybrid (KDA + MLA + MoE)", kl, batch_sizes=[1, 8, 32])
     del kl
 
+    # 4e. Mistral 5 (NemoChonk) StateCache hybrid (GDP + Sparse MQA + Shortcut Latent MoE).
+    from mini_infer.models.mistral.mistral_large5 import (
+        MistralLarge5Config,
+        MistralLarge5ForCausalLM,
+    )
+
+    torch.manual_seed(8)
+    ml5_cfg = MistralLarge5Config(
+        vocab_size=2048,
+        hidden_size=512,
+        intermediate_size=1024,
+        hybrid_layer_pattern="M-M*EM",
+        num_attention_heads=8,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_num_key_heads=8,
+        linear_num_value_heads=8,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        linear_num_householder=3,
+        linear_decay_lower_bound=-20.0,
+        n_routed_experts=16,
+        num_experts_per_tok=4,
+        moe_intermediate_size=512,
+        moe_latent_size=256,
+        n_shared_experts=1,
+        routed_scaling_factor=3.16,
+        router_bias_space="score",
+        index_topk=32,
+        index_n_heads=4,
+        index_head_dim=64,
+        num_residual_streams=3,
+        wide_residual_max_forget=0.1,
+        tie_word_embeddings=True,
+    )
+    ml5 = MistralLarge5ForCausalLM(ml5_cfg).to(device=device, dtype=torch.bfloat16).eval()
+    all_ok &= _bench_state_model(
+        "Mistral 5 NemoChonk hybrid (GDP-3 + DSA MQA + Shortcut Latent MoE)",
+        ml5,
+        batch_sizes=[1, 8, 32],
+    )
+    del ml5
+
     print("\nALL PASS" if all_ok else "\nSOME FAILED", flush=True)
     return 0 if all_ok else 1
 
