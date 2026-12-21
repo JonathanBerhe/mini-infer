@@ -137,7 +137,7 @@ def causal_conv1d_prefill(
         `x.dtype` (conv + SiLU computed in fp32) and `new_conv_state` is the
         updated `(batch, channels, kernel)` raw-input tail.
     """
-    batch, _seq_len, channels = x.shape
+    batch, seq_len, channels = x.shape
     kernel = weight.shape[-1]
     x32 = x.float().transpose(1, 2)  # (batch, channels, seq_len)
     if conv_state is None:
@@ -151,11 +151,12 @@ def causal_conv1d_prefill(
     y = functional.silu(y)
     # New state: the last `kernel` raw inputs, zero-filled on the left when
     # the sequence (plus carried context) is shorter than the kernel.
-    if conv_state is None:
-        history = torch.cat([x32.new_zeros(batch, channels, kernel), x32], dim=-1)
+    if seq_len >= kernel:
+        new_state = x32[:, :, -kernel:]
+    elif conv_state is None:
+        new_state = torch.cat([x32.new_zeros(batch, channels, kernel - seq_len), x32], dim=-1)
     else:
-        history = torch.cat([conv_state.float(), x32], dim=-1)
-    new_state = history[:, :, -kernel:]
+        new_state = torch.cat([conv_state.float()[:, :, -(kernel - seq_len) :], x32], dim=-1)
     return y.transpose(1, 2).to(x.dtype), new_state.to(x.dtype)
 
 

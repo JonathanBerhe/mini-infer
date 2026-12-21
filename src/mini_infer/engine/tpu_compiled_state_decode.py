@@ -1,7 +1,8 @@
 """Static-shape `torch.compile(backend="tpu")` decode runner for `StateCache` models.
 
 Hybrid recurrent/attention models (`Qwen35ForConditionalGeneration`,
-`NemotronHForCausalLM`, `DeepseekV4ForCausalLM`, and `KimiLinearForCausalLM`)
+`NemotronHForCausalLM`, `DeepseekV4ForCausalLM`, `KimiLinearForCausalLM`, and
+`MistralLarge5ForCausalLM`)
 use a per-request fixed-shape `StateCache` instead of `PagedKVCache`. They
 already expose `decode_step_static(input_id, positions, state_cache)` with no
 host syncs, no data-dependent shapes, and only in-place cache updates.

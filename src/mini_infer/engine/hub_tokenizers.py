@@ -1,10 +1,17 @@
-"""Fast tokenizers for checkpoints that ship their tokenizer only as hub code.
+"""Fast tokenizers for checkpoints without a standard Hugging Face tokenizer file.
 
-Kimi Linear ships no `tokenizer.json`. Its tokenizer is a Python class in the
-repository (`tokenization_kimi.py`, a `TikTokenTokenizer` over the BPE ranks
-in `tiktoken.model`), and `AutoTokenizer` loads it only with
-`trust_remote_code`. mini-infer runs no hub code in library code, so this
-module builds the same tokenizer with the `tokenizers` library:
+Two checkpoint layouts bypass `AutoTokenizer`:
+
+- Kimi Linear ships no `tokenizer.json`. Its tokenizer is a Python class in the
+  repository (`tokenization_kimi.py`, a `TikTokenTokenizer` over the BPE ranks
+  in `tiktoken.model`), and `AutoTokenizer` loads it only with
+  `trust_remote_code`.
+- Native Mistral checkpoints (such as Mistral 5 / NemoChonk) ship `params.json`
+  and `tekken.json` without `config.json`, `tokenizer_config.json`, or
+  `tokenizer.json`.
+
+mini-infer runs no hub code in library code, so this module builds equivalent
+fast tokenizers directly with the `tokenizers` library.
 
 - The BPE vocabulary and merges come from the ranks in `tiktoken.model`, as
   in the `TikTokenConverter` of transformers, but without the `tiktoken`
@@ -62,14 +69,21 @@ _KIMI_NUM_SPECIAL_IDS = _KIMI_NUM_RESERVED + 2
 
 
 def load_hub_code_tokenizer(name_or_path: str) -> PreTrainedTokenizerBase | None:
-    """The tokenizer of `name_or_path` if it ships a known hub-code tokenizer, else None.
+    """Build a fast tokenizer for hub-code or native Tekken checkpoints, else None.
 
-    `name_or_path` is a local checkpoint directory or an HF Hub repo id. A
-    checkpoint without `tokenizer_config.json`, or with any other tokenizer
-    class, gives None, and the caller loads it with `AutoTokenizer`.
+    `name_or_path` is a local checkpoint directory or an HF Hub repo id. When
+    `tokenizer_config.json` is absent and the checkpoint ships `tekken.json`
+    without `tokenizer.json`, this builds a fast Tekken BPE tokenizer. Any
+    standard HF checkpoint returns None so the caller loads it with
+    `AutoTokenizer`.
     """
     config_path = _checkpoint_file(name_or_path, "tokenizer_config.json")
     if config_path is None:
+        if _checkpoint_file(name_or_path, "tokenizer.json") is not None:
+            return None
+        tekken_path = _checkpoint_file(name_or_path, "tekken.json")
+        if tekken_path is not None:
+            return tekken_tokenizer(name_or_path, tekken_path)
         return None
     with config_path.open() as config_file:
         tokenizer_config = json.load(config_file)
@@ -78,6 +92,69 @@ def load_hub_code_tokenizer(name_or_path: str) -> PreTrainedTokenizerBase | None
     if entry != _KIMI_TOKENIZER_CLASS:
         return None
     return kimi_tokenizer(name_or_path, tokenizer_config)
+
+
+def tekken_tokenizer(name_or_path: str, tekken_path: Path) -> PreTrainedTokenizerFast:
+    """Build a fast BPE tokenizer from a native Mistral `tekken.json` file.
+
+    Tekken reserves token ids `0 .. default_num_special_tokens - 1` for special
+    tokens (filling unassigned slots with `<SPECIAL_{id}>`) and shifts the first
+    `default_vocab_size - default_num_special_tokens` BPE entries by
+    `default_num_special_tokens`.
+    """
+    with tekken_path.open(encoding="utf-8") as tekken_file:
+        payload = json.load(tekken_file)
+    cfg = dict(payload.get("config") or {})
+    pattern = str(cfg["pattern"])
+    raw_vocab = list(payload.get("vocab") or [])
+    raw_specials = list(payload.get("special_tokens") or [])
+    num_special = int(cfg.get("default_num_special_tokens", len(raw_specials)))
+    default_vocab_size = int(cfg.get("default_vocab_size", num_special + len(raw_vocab)))
+    max_bpe = max(0, default_vocab_size - num_special)
+
+    special_by_rank: dict[int, tuple[str, bool]] = {}
+    for entry in raw_specials:
+        rank = int(entry["rank"])
+        if 0 <= rank < num_special:
+            special_by_rank[rank] = (str(entry["token_str"]), bool(entry.get("is_control", True)))
+    special_tokens: list[tuple[int, str, bool]] = []
+    special_texts: set[str] = set()
+    for token_id in range(num_special):
+        text, is_control = special_by_rank.get(token_id, (f"<SPECIAL_{token_id}>", True))
+        special_tokens.append((token_id, text, is_control))
+        special_texts.add(text)
+
+    ranks: dict[bytes, int] = {}
+    for bpe_idx, entry in enumerate(raw_vocab[:max_bpe]):
+        expected_rank = int(entry.get("rank", bpe_idx))
+        if expected_rank != bpe_idx:
+            raise ValueError(
+                f"{tekken_path}: BPE entry {bpe_idx} declares non-contiguous rank {expected_rank}"
+            )
+        token_bytes = base64.b64decode(entry["token_bytes"])
+        ranks[token_bytes] = num_special + bpe_idx
+
+    backend = tiktoken_backend(ranks, pattern, special_tokens)
+    kwargs: dict[str, Any] = {}
+    for role, candidate in (
+        ("unk_token", "<unk>"),
+        ("bos_token", "<s>"),
+        ("eos_token", "</s>"),
+        ("pad_token", "<pad>"),
+    ):
+        if candidate in special_texts:
+            kwargs[role] = candidate
+    chat_template_path = _checkpoint_file(name_or_path, "chat_template.jinja")
+    if chat_template_path is not None:
+        kwargs["chat_template"] = chat_template_path.read_text(encoding="utf-8")
+    elif isinstance(payload.get("chat_template"), str):
+        kwargs["chat_template"] = payload["chat_template"]
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        clean_up_tokenization_spaces=False,
+        name_or_path=name_or_path,
+        **kwargs,
+    )
 
 
 def kimi_tokenizer(name_or_path: str, tokenizer_config: dict[str, Any]) -> PreTrainedTokenizerFast:
@@ -171,20 +248,32 @@ def tiktoken_backend(
         return "".join(to_unicode[byte] for byte in token)
 
     vocab: dict[str, int] = {}
+    for token_id, text, _ in special_tokens:
+        vocab[text] = token_id
+    str_of: dict[bytes, str] = {}
     merges: list[tuple[str, str]] = []
     for token, rank in sorted(ranks.items(), key=lambda item: item[1]):
-        vocab[as_text(token)] = rank
-        splits = [
-            (token[:index], token[index:])
-            for index in range(1, len(token))
-            if token[:index] in ranks and token[index:] in ranks
-        ]
-        splits.sort(key=lambda pair: (ranks[pair[0]], ranks[pair[1]]))
-        merges.extend((as_text(left), as_text(right)) for left, right in splits)
-    for token_id, text, _ in special_tokens:
-        if text in vocab:
-            raise ValueError(f"special token {text!r} is also a base token (id {vocab[text]})")
-        vocab[text] = token_id
+        piece = as_text(token)
+        if piece in vocab:
+            # Tekken reserves special tokens at 0..N-1 while raw BPE bytes can
+            # spell the same ASCII literal at N+k. Keep a distinct BPE key so
+            # every token id stays at its exact rank.
+            if min(id_ for id_, _, _ in special_tokens) > max(ranks.values(), default=-1):
+                raise ValueError(
+                    f"special token {piece!r} is also a base token (id {vocab[piece]})"
+                )
+            piece = f"\uffff__bpe_{rank}__"
+        str_of[token] = piece
+        vocab[piece] = rank
+        if len(token) > 1:
+            splits = [
+                (token[:index], token[index:])
+                for index in range(1, len(token))
+                if token[:index] in ranks and token[index:] in ranks
+            ]
+            if len(splits) > 1:
+                splits.sort(key=lambda pair: (ranks[pair[0]], ranks[pair[1]]))
+            merges.extend((str_of[left], str_of[right]) for left, right in splits)
 
     tokenizer = Tokenizer(BPE(vocab=vocab, merges=merges, fuse_unk=False, ignore_merges=True))
     tokenizer.pre_tokenizer = pre_tokenizers.Sequence(

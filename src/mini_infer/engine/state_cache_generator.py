@@ -19,6 +19,7 @@ dedicated driver reads more cleanly than a second branch through every
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Iterator
 from typing import Any, Protocol, runtime_checkable
@@ -65,6 +66,20 @@ class StateCacheModelLike(Protocol):
     ) -> torch.Tensor: ...
 
     def parameters(self) -> Iterator[nn.Parameter]: ...
+
+
+def _prefill_last_token_logits(
+    model: StateCacheModelLike,
+    input_ids: torch.Tensor,
+    *,
+    state_cache: Any,
+) -> torch.Tensor:
+    """Run `forward_prefill_with_cache`, requesting `last_token_only=True` when supported."""
+    prefill_fn: Any = model.forward_prefill_with_cache
+    if "last_token_only" in inspect.signature(prefill_fn).parameters:
+        out: torch.Tensor = prefill_fn(input_ids, state_cache=state_cache, last_token_only=True)
+        return out
+    return model.forward_prefill_with_cache(input_ids, state_cache=state_cache)
 
 
 def prefill_with_prefix_cache(
@@ -142,7 +157,8 @@ def prefill_with_prefix_cache(
         next_logits = step_logits[0, -1, :]
     else:
         with torch.inference_mode():
-            prefill_logits = model.forward_prefill_with_cache(
+            prefill_logits = _prefill_last_token_logits(
+                model,
                 torch.tensor([prompt_ids], device=device, dtype=torch.long),
                 state_cache=state_cache,
             )
@@ -275,8 +291,8 @@ class StateCacheGenerator:
         input_ids = torch.tensor([prompt_ids], device=self.device, dtype=torch.long)
 
         with torch.inference_mode():
-            prefill_logits = self._model.forward_prefill_with_cache(
-                input_ids, state_cache=state_cache
+            prefill_logits = _prefill_last_token_logits(
+                self._model, input_ids, state_cache=state_cache
             )
             next_token = sample(prefill_logits[0, -1, :], params)
         state_cache.advance_start_pos(len(prompt_ids))

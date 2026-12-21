@@ -166,7 +166,12 @@ def gdn_chunkwise(
     g_cum = per_head_scalar(g).cumsum(dim=-1)
 
     device = qc.device
-    use_half = device.type == "cuda" and v.dtype in (torch.bfloat16, torch.float16)
+    from mini_infer.device import is_cuda_device, is_tpu_device
+
+    use_half = (is_cuda_device(device) or is_tpu_device(device)) and v.dtype in (
+        torch.bfloat16,
+        torch.float16,
+    )
     compute_dtype = v.dtype if use_half else torch.float32
 
     causal = torch.tril(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=device))

@@ -1,1 +1,1 @@
-"""Mistral and Mixtral, with the Mixtral decoder layer."""
+"""Mistral, Mixtral, and Mistral 5 (NemoChonk) models."""

@@ -141,6 +141,11 @@ def _grouped_matmul(
     return functional.grouped_mm(rows, weight.transpose(-2, -1), offs=offs)
 
 
+# Cap active-expert weight gathering on TPU so 512-expert top-10 batches do not
+# materialize multi-gigabyte `(tokens * top_k, inter, in)` tensors in HBM.
+_TPU_MAX_GATHER_PAIRS = 64
+
+
 def _tpu_static_expert_mlp(
     x: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -157,12 +162,13 @@ def _tpu_static_expert_mlp(
     """Static-shape routed expert MLP for XLA/TPU with zero dynamic shapes or host syncs.
 
     Chooses between two static-shape formulations based on compile-time sizes:
-    - When `tokens * top_k <= num_local` (small decode batches or high expert
-      count): gather only the active experts so HBM reads scale with active
-      pairs rather than every local expert.
-    - When `tokens * top_k > num_local` (larger batches or small expert count):
-      run batched einsums so each local expert weight matrix is read once, then
-      combine through the static `(tokens, num_local)` routing matrix.
+    - When `tokens * top_k <= min(num_local, _TPU_MAX_GATHER_PAIRS)` (small
+      decode batches): gather only the active experts so HBM reads scale with
+      active pairs rather than every local expert.
+    - Otherwise (larger batches or high pair counts): run batched einsums so
+      each local expert weight matrix is read once with zero temporary weight
+      duplication in HBM, then combine through the static `(tokens, num_local)`
+      routing matrix.
     """
     tokens, top_k = topk_indices.shape
     num_local = gate_up.shape[0]
@@ -181,14 +187,14 @@ def _tpu_static_expert_mlp(
         safe_ids = local_ids
         eff_weights = topk_weights
 
-    if tokens * top_k <= num_local:
+    if tokens * top_k <= min(num_local, _TPU_MAX_GATHER_PAIRS):
         flat_ids = safe_ids.reshape(-1)
         x_rep = x[:, None, :].expand(tokens, top_k, x.shape[-1]).reshape(-1, x.shape[-1])
         w_gu = gate_up.index_select(0, flat_ids)
-        gu_out = torch.bmm(x_rep[:, None, :], w_gu.transpose(-2, -1)).squeeze(1)
+        gu_out = torch.bmm(w_gu, x_rep[:, :, None]).squeeze(-1)
         hidden = activation(gu_out)
         w_down = down.index_select(0, flat_ids)
-        out_pairs = torch.bmm(hidden[:, None, :], w_down.transpose(-2, -1)).squeeze(1)
+        out_pairs = torch.bmm(w_down, hidden[:, :, None]).squeeze(-1)
         weighted = out_pairs.to(acc_dtype) * eff_weights.reshape(-1).to(acc_dtype)[:, None]
         return weighted.view(tokens, top_k, -1).sum(dim=1).to(result_dtype)
 
