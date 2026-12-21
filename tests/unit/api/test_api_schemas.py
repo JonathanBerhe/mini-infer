@@ -2,10 +2,15 @@ import pytest
 from pydantic import ValidationError
 
 from mini_infer.api.schemas import (
+    MAX_STOP_CHARS,
+    MAX_STOP_SEQUENCES,
+    ChatCompletionRequest,
+    ChatMessage,
     CompletionChoice,
     CompletionRequest,
     CompletionResponse,
     CompletionUsage,
+    ResponseFormat,
 )
 
 
@@ -78,3 +83,63 @@ def test_completion_response_round_trips_through_json() -> None:
     parsed = CompletionResponse.model_validate_json(blob)
     assert parsed == resp
     assert parsed.object == "text_completion"
+
+
+def test_stop_sequences_accept_str_and_list_and_reject_invalid() -> None:
+    assert CompletionRequest(model="m", prompt="p", stop="END").stop_sequences == ("END",)
+    assert CompletionRequest(model="m", prompt="p", stop=["a", "b"]).stop_sequences == ("a", "b")
+    with pytest.raises(ValidationError):
+        CompletionRequest(model="m", prompt="p", stop="")
+    with pytest.raises(ValidationError):
+        CompletionRequest(model="m", prompt="p", stop=["ok", ""])
+    with pytest.raises(ValidationError):
+        CompletionRequest(model="m", prompt="p", stop=["x"] * (MAX_STOP_SEQUENCES + 1))
+    with pytest.raises(ValidationError):
+        CompletionRequest(model="m", prompt="p", stop="x" * (MAX_STOP_CHARS + 1))
+
+
+def test_response_format_validation() -> None:
+    assert ResponseFormat(type="text").type == "text"
+    assert ResponseFormat(type="json_object").type == "json_object"
+    schema_fmt = ResponseFormat.model_validate(
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+        }
+    )
+    assert schema_fmt.json_schema is not None
+    assert schema_fmt.json_schema.schema_ == {"type": "object"}
+    assert ResponseFormat(type="regex", regex="[0-9]+").regex == "[0-9]+"
+
+    with pytest.raises(ValidationError):
+        ResponseFormat(type="json_schema")
+    with pytest.raises(ValidationError):
+        ResponseFormat(type="regex")
+    with pytest.raises(ValidationError):
+        ResponseFormat(type="text", regex="abc")
+
+
+def test_chat_completion_request_validation() -> None:
+    from mini_infer.api.schemas import MAX_PROMPT_CHARS
+
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[ChatMessage(role="user", content="hi")],
+        max_tokens=16,
+        max_completion_tokens=8,
+        stop="END",
+    )
+    assert req.effective_max_tokens == 8
+    assert req.stop_sequences == ("END",)
+
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(model="m", messages=[])
+    half = MAX_PROMPT_CHARS // 2 + 1
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model="m",
+            messages=[
+                ChatMessage(role="user", content="a" * half),
+                ChatMessage(role="assistant", content="b" * half),
+            ],
+        )

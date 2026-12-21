@@ -46,11 +46,19 @@ from mini_infer.api.kv_events_publisher import ZmqKVEventPublisher
 from mini_infer.api.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from mini_infer.api.metrics import render_metrics
 from mini_infer.api.schemas import (
+    ChatCompletionChoice,
+    ChatCompletionChunk,
+    ChatCompletionChunkChoice,
+    ChatCompletionDelta,
+    ChatCompletionMessage,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
     CompletionChoice,
     CompletionChunk,
     CompletionRequest,
     CompletionResponse,
     CompletionUsage,
+    ResponseFormat,
 )
 from mini_infer.cache.state_prefix_cache import StatePrefixCache
 from mini_infer.engine.cuda_graph_decode import supports_decode_cuda_graph
@@ -59,8 +67,9 @@ from mini_infer.engine.model_runner import (
     DEFAULT_NUM_BLOCKS,
     ModelRunner,
 )
-from mini_infer.engine.sampler import SamplingParams
+from mini_infer.engine.sampler import LogitsProcessor, SamplingParams
 from mini_infer.engine.state_cache_generator import StateCacheGenerator
+from mini_infer.engine.structured import make_response_format_resolver
 from mini_infer.exceptions import EngineNotRunningError, RequestFailedError
 from mini_infer.models import architecture_uses_state_cache
 from mini_infer.scheduler import (
@@ -93,6 +102,15 @@ if _PD_MODE not in {"serial", "parallel"}:
 # default for that path; set MINI_INFER_PREFIX_SHARING=0 to disable under memory
 # pressure. No effect on the PagedKVCache path (which has its own prefix cache).
 _PREFIX_SHARING = os.environ.get("MINI_INFER_PREFIX_SHARING", "1").lower() in {"1", "true", "yes"}
+
+# Structured-output grammar backend for `response_format`: "auto" (xgrammar when
+# installed, else pure-Python FSM), "fsm", "xgrammar", or "off".
+_GRAMMAR_BACKEND = os.environ.get("MINI_INFER_GRAMMAR_BACKEND", "auto").lower()
+if _GRAMMAR_BACKEND not in {"auto", "fsm", "xgrammar", "off"}:
+    raise ValueError(
+        "MINI_INFER_GRAMMAR_BACKEND must be 'auto', 'fsm', 'xgrammar', or 'off'; "
+        f"got {_GRAMMAR_BACKEND!r}"
+    )
 
 
 def _env_flag(name: str) -> bool:
@@ -221,6 +239,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     scheduler.start()
     app.state.scheduler = scheduler
     app.state.served_model_name = served_model_name
+    # A scheduler without a tokenizer (such as a test double) serves no
+    # `response_format` constraints.
+    scheduler_tokenizer = getattr(scheduler, "tokenizer", None)
+    if _GRAMMAR_BACKEND != "off" and scheduler_tokenizer is not None:
+        app.state.response_format_resolver = make_response_format_resolver(
+            scheduler_tokenizer,
+            backend=_GRAMMAR_BACKEND,  # type: ignore[arg-type]
+        )
+    else:
+        app.state.response_format_resolver = None
     try:
         yield
     finally:
@@ -299,12 +327,17 @@ async def completions(
     scheduler: ContinuousScheduler | PDScheduler | StateCacheContinuousScheduler = (
         fastapi_req.app.state.scheduler
     )
+    resolved = _resolve_logits_processors(fastapi_req, req.response_format)
+    if isinstance(resolved, JSONResponse):
+        return resolved
     internal = Request(
         prompt=req.prompt,
         sampling_params=SamplingParams(
             temperature=req.temperature,
             top_p=req.top_p,
             top_k=req.top_k,
+            stop=req.stop_sequences,
+            logits_processors=resolved,
         ),
         max_tokens=req.max_tokens,
     )
@@ -394,6 +427,139 @@ async def completions(
     )
 
 
+@app.post("/v1/chat/completions", response_model=None)
+async def chat_completions(
+    req: ChatCompletionRequest,
+    fastapi_req: FastAPIRequest,
+    _auth: None = Depends(_verify_auth),
+) -> StreamingResponse | JSONResponse | ChatCompletionResponse:
+    """Serve OpenAI-compatible chat completions through the model chat template."""
+    scheduler: ContinuousScheduler | PDScheduler | StateCacheContinuousScheduler = (
+        fastapi_req.app.state.scheduler
+    )
+    resolved = _resolve_logits_processors(fastapi_req, req.response_format)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+
+    tokenizer = getattr(scheduler, "tokenizer", None)
+    encode_messages = getattr(tokenizer, "encode_messages", None)
+    if encode_messages is None:
+        return _invalid_request_response("model tokenizer does not support chat templates")
+    try:
+        prompt_ids = encode_messages(
+            [{"role": message.role, "content": message.content} for message in req.messages],
+            enable_thinking=req.enable_thinking,
+        )
+    except ValueError as exc:
+        return _invalid_request_response(str(exc))
+
+    internal = Request(
+        prompt="",
+        prompt_token_ids=tuple(prompt_ids),
+        sampling_params=SamplingParams(
+            temperature=req.temperature,
+            top_p=req.top_p,
+            top_k=req.top_k,
+            stop=req.stop_sequences,
+            logits_processors=resolved,
+        ),
+        max_tokens=req.effective_max_tokens,
+    )
+    completion_id = f"chatcmpl-{uuid4().hex[:12]}"
+    created = int(time.time())
+
+    try:
+        handle = scheduler.submit(internal)
+    except EngineNotRunningError:
+        logger.error("%s: rejected, the engine is not running", completion_id)
+        return _engine_unavailable_response()
+
+    if req.stream:
+
+        async def event_stream() -> AsyncIterator[str]:
+            watcher = asyncio.create_task(_watch_disconnect(fastapi_req, handle))
+            sent_role = False
+            try:
+                while True:
+                    try:
+                        step = await handle.get_step_async()
+                    except EngineNotRunningError:
+                        logger.error("%s: the engine stopped mid-stream", completion_id)
+                        yield f"data: {json.dumps(_ENGINE_UNAVAILABLE)}\n\n"
+                        break
+                    except RequestFailedError:
+                        logger.error("%s: the engine failed the request mid-stream", completion_id)
+                        yield f"data: {json.dumps(_REQUEST_FAILED)}\n\n"
+                        break
+                    if step.finish_reason is not None:
+                        delta = ChatCompletionDelta(role="assistant" if not sent_role else None)
+                        chunk = ChatCompletionChunk(
+                            id=completion_id,
+                            created=created,
+                            model=req.model,
+                            choices=[
+                                ChatCompletionChunkChoice(
+                                    delta=delta, finish_reason=step.finish_reason
+                                )
+                            ],
+                        )
+                        yield f"data: {_dump_chat_chunk(chunk)}\n\n"
+                        break
+                    if not sent_role:
+                        delta = ChatCompletionDelta(role="assistant", content=step.text)
+                        sent_role = True
+                    elif step.text:
+                        delta = ChatCompletionDelta(content=step.text)
+                    else:
+                        continue
+                    chunk = ChatCompletionChunk(
+                        id=completion_id,
+                        created=created,
+                        model=req.model,
+                        choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=None)],
+                    )
+                    yield f"data: {_dump_chat_chunk(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                watcher.cancel()
+                handle.cancel()
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    try:
+        text_parts: list[str] = []
+        while True:
+            step = await handle.get_step_async()
+            if step.finish_reason is not None:
+                break
+            text_parts.append(step.text)
+    except EngineNotRunningError:
+        logger.error("%s: the engine stopped before the request finished", completion_id)
+        return _engine_unavailable_response()
+    except RequestFailedError:
+        logger.error("%s: the engine failed the request", completion_id)
+        return JSONResponse(status_code=500, content=_REQUEST_FAILED)
+    finally:
+        handle.cancel()
+    result = handle.build_result("".join(text_parts), step.finish_reason)
+    return ChatCompletionResponse(
+        id=completion_id,
+        created=created,
+        model=req.model,
+        choices=[
+            ChatCompletionChoice(
+                message=ChatCompletionMessage(content=result.text),
+                finish_reason=result.finish_reason,
+            )
+        ],
+        usage=CompletionUsage(
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=len(result.tokens),
+            total_tokens=result.prompt_tokens + len(result.tokens),
+        ),
+    )
+
+
 # Fixed messages, because a response must not carry internal state. A 503 means the
 # engine is down for all requests. A 500 means it failed only this request.
 _ENGINE_UNAVAILABLE = {"error": {"type": "engine_unavailable", "message": "engine is not running"}}
@@ -403,10 +569,47 @@ _REQUEST_FAILED = {
         "message": "the engine failed while processing this request",
     }
 }
+_RESPONSE_FORMAT_UNSUPPORTED = {
+    "error": {
+        "type": "not_implemented_error",
+        "message": "structured outputs require a configured response_format_resolver",
+    }
+}
 
 
 def _engine_unavailable_response() -> JSONResponse:
     return JSONResponse(status_code=503, content=_ENGINE_UNAVAILABLE)
+
+
+def _invalid_request_response(message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={"error": {"type": "invalid_request_error", "message": message}},
+    )
+
+
+def _resolve_logits_processors(
+    fastapi_req: FastAPIRequest,
+    response_format: ResponseFormat | None,
+) -> tuple[LogitsProcessor, ...] | JSONResponse:
+    """Resolve `response_format` into logits processors through `app.state`."""
+    if response_format is None or response_format.type == "text":
+        return ()
+    resolver = getattr(fastapi_req.app.state, "response_format_resolver", None)
+    if resolver is None:
+        return JSONResponse(status_code=501, content=_RESPONSE_FORMAT_UNSUPPORTED)
+    try:
+        return tuple(resolver(response_format))
+    except ValueError as exc:
+        return _invalid_request_response(str(exc))
+
+
+def _dump_chat_chunk(chunk: ChatCompletionChunk) -> str:
+    """Serialize a chat stream chunk without null fields inside `delta`."""
+    payload = chunk.model_dump()
+    for choice in payload["choices"]:
+        choice["delta"] = {k: v for k, v in choice["delta"].items() if v is not None}
+    return json.dumps(payload)
 
 
 async def _watch_disconnect(fastapi_req: FastAPIRequest, handle: RequestHandle) -> None:

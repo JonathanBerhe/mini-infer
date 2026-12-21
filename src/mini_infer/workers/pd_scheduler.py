@@ -42,6 +42,8 @@ from collections.abc import Callable
 from typing import Literal
 
 from mini_infer.engine.model_runner import ModelRunner
+from mini_infer.engine.stop_sequences import StopSequenceMatcher
+from mini_infer.engine.tokenizer import Tokenizer
 from mini_infer.exceptions import EngineNotRunningError, OutOfMemoryError
 from mini_infer.scheduler.request_state import (
     GenerationResult,
@@ -138,6 +140,11 @@ class PDScheduler:
         self._handoffs: dict[int, KVHandoff] = {}
         self._session: DecodeSession | None = None
         self._handoff_queue: queue.Queue[tuple[RunningRequest, KVHandoff]] | None = None
+
+    @property
+    def tokenizer(self) -> Tokenizer:
+        """Return the tokenizer of the underlying runner."""
+        return self._runner.tokenizer
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -390,12 +397,14 @@ class PDScheduler:
         for r, handoff in zip(prefilling, handoffs, strict=True):
             slot_id = self._session.add_handoff(handoff)
             r.state = RequestState.DECODING
+            if r.request.sampling_params.stop:
+                r.stop_matcher = StopSequenceMatcher(r.request.sampling_params.stop)
             self._decoding[slot_id] = r
             self._handoffs[slot_id] = handoff
             # First token comes from the handoff (not from a decode forward).
             first_token = handoff.first_sampled_token_id
-            self._emit_token(r, first_token)
-            self._check_termination(slot_id, r, first_token)
+            stopped = self._emit_token(r, first_token)
+            self._check_termination(slot_id, r, first_token, stopped=stopped)
 
     def _run_decode_step(self) -> None:
         """One batched decode forward over the session; emit per-slot tokens.
@@ -416,8 +425,8 @@ class PDScheduler:
             if r.cancel_event.is_set():
                 # Will be reaped in `_reap_cancelled`; skip emission.
                 continue
-            self._emit_token(r, token)
-            self._check_termination(slot_id, r, token)
+            stopped = self._emit_token(r, token)
+            self._check_termination(slot_id, r, token, stopped=stopped)
 
     def _reap_cancelled(self) -> None:
         """Remove slots whose `cancel_event` fired since the last step.
@@ -563,19 +572,27 @@ class PDScheduler:
         assert self._session is not None
         slot_id = self._session.add_handoff(handoff)
         r.state = RequestState.DECODING
+        if r.request.sampling_params.stop:
+            r.stop_matcher = StopSequenceMatcher(r.request.sampling_params.stop)
         self._decoding[slot_id] = r
         self._handoffs[slot_id] = handoff
         first_token = handoff.first_sampled_token_id
-        self._emit_token(r, first_token)
-        self._check_termination(slot_id, r, first_token)
+        stopped = self._emit_token(r, first_token)
+        self._check_termination(slot_id, r, first_token, stopped=stopped)
 
     # ── per-request bookkeeping ──────────────────────────────────────
 
-    def _emit_token(self, r: RunningRequest, token: int) -> None:
-        """Append the token to the request's history and push a `GenerationStep`."""
+    def _emit_token(self, r: RunningRequest, token: int) -> bool:
+        """Append the token to the request history and push a `GenerationStep`.
+
+        Returns True when a configured stop sequence matches the output.
+        """
         r.tokens_generated.append(token)
         text = self._runner.tokenizer.decode([token])
         r.last_text = (r.last_text or "") + text
+        stopped = False
+        if r.stop_matcher is not None:
+            text, stopped = r.stop_matcher.push(text)
         try:
             r.output_queue.put(
                 GenerationStep(text=text, finish_reason=None, num_tokens=1),
@@ -584,10 +601,21 @@ class PDScheduler:
         except queue.Full:
             # Consumer is gone; cancel and let `_reap_cancelled` clean up.
             r.cancel_event.set()
+        return stopped
 
-    def _check_termination(self, slot_id: int, r: RunningRequest, last_token: int) -> None:
-        """Reap the slot if it hit `max_tokens` or emitted EOS."""
+    def _check_termination(
+        self,
+        slot_id: int,
+        r: RunningRequest,
+        last_token: int,
+        *,
+        stopped: bool = False,
+    ) -> None:
+        """Reap the slot if it hit a stop sequence, `max_tokens`, or EOS."""
         handoff = self._handoffs[slot_id]
+        if stopped:
+            self._terminate_slot(slot_id, r, reason="stop")
+            return
         if len(r.tokens_generated) >= handoff.max_tokens:
             self._terminate_slot(slot_id, r, reason="length")
             return
@@ -614,6 +642,14 @@ class PDScheduler:
         if r.state == RequestState.DONE:
             # Already terminated; idempotent.
             return
+        if not failed and r.stop_matcher is not None:
+            remainder = r.stop_matcher.flush()
+            if remainder:
+                with contextlib.suppress(queue.Full):
+                    r.output_queue.put(
+                        GenerationStep(text=remainder, finish_reason=None, num_tokens=0),
+                        timeout=self.TERMINAL_PUT_TIMEOUT_S,
+                    )
         r.state = RequestState.DONE
         r.finish_reason = reason  # type: ignore[assignment]
         terminal = GenerationStep(text="", finish_reason=reason, failed=failed)  # type: ignore[arg-type]

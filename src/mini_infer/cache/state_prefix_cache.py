@@ -24,6 +24,8 @@ suffix to replay).
 from __future__ import annotations
 
 import dataclasses
+from collections import OrderedDict
+from typing import Any
 
 import torch
 
@@ -46,62 +48,91 @@ class _LayerSnapshot:
 
 @dataclasses.dataclass
 class PrefixSnapshot:
-    """The full `StateCache` state after prefilling some prompt, plus the logits
-    that predict the next token (for an exact-length hit)."""
+    """State-cache snapshot after prefilling a token prefix, plus next-token logits.
+
+    `layers` holds DeepSeek-V4 `_LayerSnapshot` entries when snapshotting a V4
+    `StateCache`. Other hybrid caches (`Qwen35StateCache`, `NemotronHStateCache`,
+    `KimiStateCache`) store their payload in `payload`.
+    """
 
     position: int
     next_logits: torch.Tensor  # (vocab,)
-    layers: list[_LayerSnapshot]
+    layers: list[_LayerSnapshot] = dataclasses.field(default_factory=list)
+    payload: dict[str, object] | None = None
 
 
 class StatePrefixCache:
-    """Maps a prompt token-id prefix to a `StateCache` snapshot for reuse.
+    """Maps token-id prefixes to state-cache snapshots for cross-request reuse.
 
-    Single-request granularity: snapshots come from B=1 caches (row 0). FIFO
-    eviction past `max_entries`.
+    Uses LRU eviction past `max_entries`. When `checkpoint_interval` is set,
+    `prefill_with_prefix_cache` also snapshots intermediate prefix boundaries
+    every `checkpoint_interval` tokens so two prompts that share a prefix hit
+    even when that prefix was never sent alone.
     """
 
-    def __init__(self, max_entries: int = 64) -> None:
+    def __init__(
+        self,
+        max_entries: int = 64,
+        *,
+        checkpoint_interval: int | None = None,
+    ) -> None:
         if max_entries <= 0:
             raise ValueError(f"max_entries must be positive, got {max_entries}")
+        if checkpoint_interval is not None and checkpoint_interval <= 0:
+            raise ValueError(
+                f"checkpoint_interval must be positive when set, got {checkpoint_interval}"
+            )
         self._max_entries = max_entries
-        self._entries: dict[tuple[int, ...], PrefixSnapshot] = {}
+        self._checkpoint_interval = checkpoint_interval
+        self._entries: OrderedDict[tuple[int, ...], PrefixSnapshot] = OrderedDict()
+
+    @property
+    def checkpoint_interval(self) -> int | None:
+        return self._checkpoint_interval
 
     def __len__(self) -> int:
         return len(self._entries)
 
     def match(self, prompt_ids: list[int]) -> tuple[int, PrefixSnapshot | None]:
-        """Return `(matched_len, snapshot)` for the longest cached prompt that is
-        a prefix of `prompt_ids` (matched_len <= len(prompt_ids)), else `(0, None)`."""
+        """Return `(matched_len, snapshot)` for the longest cached prefix of `prompt_ids`."""
         best_len = 0
+        best_key: tuple[int, ...] | None = None
         best: PrefixSnapshot | None = None
+        prompt_tuple = tuple(prompt_ids)
         for key, snapshot in self._entries.items():
             klen = len(key)
-            if klen <= len(prompt_ids) and klen > best_len and prompt_ids[:klen] == list(key):
-                best_len, best = klen, snapshot
+            if klen <= len(prompt_tuple) and klen > best_len and prompt_tuple[:klen] == key:
+                best_len, best_key, best = klen, key, snapshot
+        if best_key is not None:
+            self._entries.move_to_end(best_key)
         return best_len, best
 
     def insert(self, prompt_ids: list[int], snapshot: PrefixSnapshot) -> None:
         key = tuple(prompt_ids)
         if key in self._entries:
+            self._entries.move_to_end(key)
             return
         if len(self._entries) >= self._max_entries:
-            # FIFO: drop the oldest inserted entry.
-            oldest = next(iter(self._entries))
-            del self._entries[oldest]
+            self._entries.popitem(last=False)
         self._entries[key] = snapshot
 
     @staticmethod
     def snapshot_from_cache(
-        state_cache: StateCache, next_logits: torch.Tensor, *, row: int = 0
+        state_cache: Any, next_logits: torch.Tensor, *, row: int = 0
     ) -> PrefixSnapshot:
         """Clone `state_cache` row `row` into a reusable snapshot."""
         if not isinstance(state_cache, StateCache):
-            raise TypeError(
-                f"StatePrefixCache snapshots the V4 StateCache only; got "
-                f"{type(state_cache).__name__}. Prefix sharing for the Kimi "
-                f"KimiStateCache (KDA state snapshots) is a follow-up — serve "
-                f"that family with prefix sharing disabled."
+            snap_fn = getattr(state_cache, "snapshot_row", None)
+            if snap_fn is None:
+                raise TypeError(
+                    f"StatePrefixCache requires StateCache or a cache with snapshot_row; "
+                    f"got {type(state_cache).__name__}."
+                )
+            payload = snap_fn(row=row)
+            return PrefixSnapshot(
+                position=int(state_cache.start_pos),
+                next_logits=next_logits.clone(),
+                payload=payload,
             )
         layers: list[_LayerSnapshot] = []
         for layer_idx in range(state_cache.num_layers):
@@ -139,9 +170,20 @@ class StatePrefixCache:
         )
 
     @staticmethod
-    def restore_into(snapshot: PrefixSnapshot, state_cache: StateCache, *, row: int = 0) -> None:
-        """Copy a snapshot back into `state_cache` row `row`, restoring counters
-        and `start_pos` so a subsequent decode continues correctly."""
+    def restore_into(snapshot: PrefixSnapshot, state_cache: Any, *, row: int = 0) -> None:
+        """Copy a snapshot back into `state_cache` row `row` and restore `start_pos`."""
+        if snapshot.payload is not None:
+            restore_fn = getattr(state_cache, "restore_row", None)
+            if restore_fn is None:
+                raise TypeError(
+                    f"target cache {type(state_cache).__name__} has no restore_row method"
+                )
+            restore_fn(snapshot.payload, row=row)
+            return
+        if not isinstance(state_cache, StateCache):
+            raise TypeError(
+                f"V4 PrefixSnapshot requires a StateCache target; got {type(state_cache).__name__}"
+            )
         if state_cache.num_layers != len(snapshot.layers):
             raise ValueError("snapshot layer count does not match the target StateCache")
         for layer_idx, layer_snap in enumerate(snapshot.layers):

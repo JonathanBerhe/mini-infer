@@ -271,3 +271,69 @@ class Qwen35StateCache:
                     rows = min(dst.lsa_centroids.shape[1], src.lsa_centroids.shape[1])
                     dst.lsa_centroids[dst_row, :rows] = src.lsa_centroids[src_row, :rows]
                     dst.lsa_members[dst_row, :rows] = src.lsa_members[src_row, :rows]
+
+    def snapshot_row(self, *, row: int = 0) -> dict[str, object]:
+        """Clone row `row` across all GDN and full-attention layers for prefix caching."""
+        pos = self.start_pos
+        layers: list[tuple[object, ...]] = []
+        for layer in self._layers:
+            if isinstance(layer, QwenGdnLayerState):
+                layers.append(
+                    (
+                        "gdn",
+                        layer.recurrent_state[row : row + 1].clone(),
+                        layer.conv[row : row + 1].clone(),
+                    )
+                )
+            else:
+                lsa_c = (
+                    None
+                    if layer.lsa_centroids is None
+                    else layer.lsa_centroids[row : row + 1].clone()
+                )
+                lsa_m = (
+                    None if layer.lsa_members is None else layer.lsa_members[row : row + 1].clone()
+                )
+                layers.append(
+                    (
+                        "attn",
+                        layer.k[row : row + 1, :pos].clone(),
+                        layer.v[row : row + 1, :pos].clone(),
+                        lsa_c,
+                        lsa_m,
+                    )
+                )
+        return {"kind": "qwen35", "position": pos, "layers": layers}
+
+    def restore_row(self, snapshot: dict[str, object], *, row: int = 0) -> None:
+        """Restore a row snapshot produced by `snapshot_row` into row `row`."""
+        if snapshot.get("kind") != "qwen35":
+            raise TypeError(f"expected qwen35 snapshot, got {snapshot.get('kind')!r}")
+        raw_layers = snapshot["layers"]
+        assert isinstance(raw_layers, list)
+        if len(raw_layers) != self.num_layers:
+            raise ValueError("snapshot layer count does not match the target Qwen35StateCache")
+        for layer_idx, item in enumerate(raw_layers):
+            dst = self._layers[layer_idx]
+            kind = item[0]
+            if kind == "gdn" and isinstance(dst, QwenGdnLayerState):
+                dst.recurrent_state[row : row + 1].copy_(item[1])
+                dst.conv[row : row + 1].copy_(item[2])
+            elif kind == "attn" and isinstance(dst, QwenAttentionLayerState):
+                k_snap: torch.Tensor = item[1]
+                v_snap: torch.Tensor = item[2]
+                span = k_snap.shape[1]
+                dst.k[row : row + 1, :span].copy_(k_snap)
+                dst.v[row : row + 1, :span].copy_(v_snap)
+                if dst.lsa_centroids is not None and item[3] is not None:
+                    assert dst.lsa_members is not None
+                    lsa_c: torch.Tensor = item[3]
+                    lsa_m: torch.Tensor = item[4]
+                    rows = min(dst.lsa_centroids.shape[1], lsa_c.shape[1])
+                    dst.lsa_centroids[row : row + 1, :rows].copy_(lsa_c[:, :rows])
+                    dst.lsa_members[row : row + 1, :rows].copy_(lsa_m[:, :rows])
+            else:
+                raise ValueError(f"layer {layer_idx}: snapshot kind {kind!r} mismatches cache")
+        pos = snapshot["position"]
+        assert isinstance(pos, int)
+        self.start_pos = pos

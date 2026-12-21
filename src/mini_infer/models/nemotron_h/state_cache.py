@@ -185,3 +185,55 @@ class NemotronHStateCache:
                 span = min(dst.k.shape[1], src.k.shape[1])
                 dst.k[dst_row, :span] = src.k[src_row, :span]
                 dst.v[dst_row, :span] = src.v[src_row, :span]
+
+    def snapshot_row(self, *, row: int = 0) -> dict[str, object]:
+        """Clone row `row` across all Mamba-2 and attention layers for prefix caching."""
+        pos = self.start_pos
+        layers: list[tuple[object, ...] | None] = []
+        for layer in self._layers:
+            if isinstance(layer, NemotronMambaLayerState):
+                layers.append(
+                    ("mamba", layer.ssm[row : row + 1].clone(), layer.conv[row : row + 1].clone())
+                )
+            elif isinstance(layer, NemotronAttentionLayerState):
+                layers.append(
+                    (
+                        "attn",
+                        layer.k[row : row + 1, :pos].clone(),
+                        layer.v[row : row + 1, :pos].clone(),
+                    )
+                )
+            else:
+                layers.append(None)
+        return {"kind": "nemotron_h", "position": pos, "layers": layers}
+
+    def restore_row(self, snapshot: dict[str, object], *, row: int = 0) -> None:
+        """Restore a row snapshot produced by `snapshot_row` into row `row`."""
+        if snapshot.get("kind") != "nemotron_h":
+            raise TypeError(f"expected nemotron_h snapshot, got {snapshot.get('kind')!r}")
+        raw_layers = snapshot["layers"]
+        assert isinstance(raw_layers, list)
+        if len(raw_layers) != self.num_layers:
+            raise ValueError("snapshot layer count does not match the target NemotronHStateCache")
+        for layer_idx, item in enumerate(raw_layers):
+            dst = self._layers[layer_idx]
+            if item is None and dst is None:
+                continue
+            if item is not None and item[0] == "mamba" and isinstance(dst, NemotronMambaLayerState):
+                dst.ssm[row : row + 1].copy_(item[1])
+                dst.conv[row : row + 1].copy_(item[2])
+            elif (
+                item is not None
+                and item[0] == "attn"
+                and isinstance(dst, NemotronAttentionLayerState)
+            ):
+                k_snap: torch.Tensor = item[1]
+                v_snap: torch.Tensor = item[2]
+                span = k_snap.shape[1]
+                dst.k[row : row + 1, :span].copy_(k_snap)
+                dst.v[row : row + 1, :span].copy_(v_snap)
+            else:
+                raise ValueError(f"layer {layer_idx}: snapshot mismatches NemotronHStateCache")
+        pos = snapshot["position"]
+        assert isinstance(pos, int)
+        self.start_pos = pos

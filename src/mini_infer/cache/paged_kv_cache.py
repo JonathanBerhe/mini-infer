@@ -12,6 +12,16 @@ from mini_infer.cache.turbo_kernel import (
     supports_fused_kernel,
 )
 from mini_infer.device import is_cuda_device, is_tpu_device
+from mini_infer.exceptions import OutOfMemoryError
+
+
+@dataclasses.dataclass(frozen=True)
+class SwappedSlot:
+    """Host-memory snapshot of one preempted `PagedKVCache` slot."""
+
+    host_block_ids: tuple[int, ...]
+    num_tokens: int
+    prompt_token_ids: tuple[int, ...]
 
 
 @dataclasses.dataclass
@@ -302,24 +312,91 @@ class PagedKVCache(DynamicCache):  # type: ignore[misc]
         if not chain:
             return batch_idx
 
-        matched = self._prefix_cache.lookup(chain)
-        num_cached_blocks = len(matched)
-        if num_cached_blocks == 0:
-            return batch_idx
         # Last-token rule: leave at least one token un-prefilled so the
         # scheduler's first forward over this slot produces logits.
-        if num_cached_blocks * self._pool.block_size >= len(prompt_token_ids):
-            num_cached_blocks -= 1
-        if num_cached_blocks <= 0:
+        max_cached_blocks = len(chain)
+        if max_cached_blocks * self._pool.block_size >= len(prompt_token_ids):
+            max_cached_blocks -= 1
+        if max_cached_blocks <= 0:
             return batch_idx
 
-        for block_id in matched[:num_cached_blocks]:
+        matched = self._prefix_cache.lookup(chain[:max_cached_blocks])
+        slot_blocks: list[int] = []
+        for block_id in matched:
             self._prefix_cache.incref(block_id)
-        self._block_ids[batch_idx] = list(matched[:num_cached_blocks])
+            slot_blocks.append(block_id)
+
+        # Tier-2 prefix promotion: check HostBlockPool for blocks right after
+        # the GPU prefix match and copy them back into fresh GPU blocks.
+        host_pool = self._pool.host_pool
+        if host_pool is not None and len(slot_blocks) < max_cached_blocks:
+            remaining = chain[len(slot_blocks) : max_cached_blocks]
+            host_hits = host_pool.lookup_prefix_chain(remaining)
+            for block_hash, token_ids, host_block_id in host_hits:
+                try:
+                    gpu_block_id = self._pool.allocate()
+                except OutOfMemoryError:
+                    break
+                host_pool.promote_prefix_block(self._pool, block_hash, host_block_id, gpu_block_id)
+                canonical_id, was_dup = self._prefix_cache.publish(
+                    block_hash, token_ids, gpu_block_id
+                )
+                if was_dup:
+                    self._pool.free(gpu_block_id)
+                slot_blocks.append(canonical_id)
+
+        if not slot_blocks:
+            return batch_idx
+
+        num_cached_blocks = len(slot_blocks)
+        self._block_ids[batch_idx] = slot_blocks
         self._num_tokens[batch_idx] = num_cached_blocks * self._pool.block_size
         self._slot_num_published[batch_idx] = num_cached_blocks
         self._slot_parent_hash[batch_idx] = chain[num_cached_blocks - 1][0]
         return batch_idx
+
+    def swap_out_slot(self, batch_idx: int) -> SwappedSlot:
+        """Copy `batch_idx`'s GPU blocks to `HostBlockPool` and remove its GPU slot."""
+        host_pool = self._pool.host_pool
+        if host_pool is None:
+            raise RuntimeError("swap_out_slot requires a BlockPool with an attached HostBlockPool")
+        if not 0 <= batch_idx < self.batch_size:
+            raise IndexError(f"batch_idx={batch_idx} out of range for batch_size={self.batch_size}")
+        gpu_blocks = list(self._block_ids[batch_idx])
+        num_tokens = self._num_tokens[batch_idx]
+        prompt_tokens = tuple(self._slot_prompt_tokens[batch_idx])
+        host_ids = host_pool.swap_out_blocks(self._pool, gpu_blocks)
+        self.remove_request(batch_idx)
+        return SwappedSlot(
+            host_block_ids=tuple(host_ids),
+            num_tokens=num_tokens,
+            prompt_token_ids=prompt_tokens,
+        )
+
+    def swap_in_slot(self, swapped: SwappedSlot) -> int:
+        """Allocate fresh GPU blocks, copy `swapped` back from host RAM, and return `batch_idx`."""
+        host_pool = self._pool.host_pool
+        if host_pool is None:
+            raise RuntimeError("swap_in_slot requires a BlockPool with an attached HostBlockPool")
+        gpu_ids: list[int] = []
+        try:
+            for _ in swapped.host_block_ids:
+                gpu_ids.append(self._pool.allocate())
+        except OutOfMemoryError:
+            for bid in gpu_ids:
+                self._pool.free(bid)
+            raise
+        host_pool.swap_in_blocks(self._pool, swapped.host_block_ids, gpu_ids)
+        self._layout_changed()
+        self._block_ids.append(gpu_ids)
+        self._num_tokens.append(swapped.num_tokens)
+        self._slot_prompt_tokens.append(list(swapped.prompt_token_ids))
+        # Restored swap blocks stay private to this slot so `remove_request` frees them cleanly.
+        self._slot_num_published.append(0)
+        self._slot_parent_hash.append(None)
+        self._nvfp4_shadow.append(None)
+        self._nvfp4_shadow_block_id.append(None)
+        return self.batch_size - 1
 
     def remove_request(self, batch_idx: int) -> None:
         """Free this request's blocks and remove its slot. Shifts later indices down by 1."""

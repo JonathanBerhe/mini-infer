@@ -16,7 +16,9 @@ from mini_infer.engine.sampler import SamplingParams
 from mini_infer.exceptions import EngineNotRunningError, RequestFailedError
 
 if TYPE_CHECKING:
-    from mini_infer.engine.dspark.spec import SpecDecodeState, SpecSummary
+    from mini_infer.cache.paged_kv_cache import SwappedSlot
+    from mini_infer.engine.proposer import DraftState, SpecSummary
+    from mini_infer.engine.stop_sequences import StopSequenceMatcher
     from mini_infer.engine.tokenizer import TextStream
 
 # `cancelled` covers both API-side cancellation (client disconnect on a
@@ -29,9 +31,17 @@ FinishReason = Literal["stop", "length", "cancelled"]
 
 @dataclasses.dataclass(frozen=True)
 class Request:
+    """One generation request submitted to a scheduler.
+
+    When `prompt_token_ids` is set, the scheduler uses those ids directly
+    instead of calling `tokenizer.encode(prompt)`. Chat endpoints use this field
+    to preserve exact template tokenization without extra BOS tokens.
+    """
+
     prompt: str
     sampling_params: SamplingParams
     max_tokens: int
+    prompt_token_ids: tuple[int, ...] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,8 +170,11 @@ class RunningRequest:
     last_logits: torch.Tensor | None = None
     last_text: str = ""
     text_stream: "TextStream | None" = None
+    stop_matcher: "StopSequenceMatcher | None" = None
     pending_decode_tokens: list[int] | None = None
-    spec: "SpecDecodeState | None" = None
+    swapped_slot: "SwappedSlot | None" = None
+    recompute_prefill_ids: list[int] | None = None
+    spec: "DraftState | None" = None
     spec_summary: "SpecSummary | None" = None
     finish_reason: FinishReason | None = None
 

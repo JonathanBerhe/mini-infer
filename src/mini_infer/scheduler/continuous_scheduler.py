@@ -58,28 +58,25 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
 from mini_infer.cache.paged_kv_cache import PagedKVCache
 from mini_infer.device import is_cuda_device
 from mini_infer.engine.device_tokens import DeviceTokens
-from mini_infer.engine.dspark.spec import (
-    DSparkSpec,
-    DSparkStats,
-    SpecDecodeState,
-    context_window,
-    verify_block,
-)
+from mini_infer.engine.dspark.spec import DSparkSpec
 from mini_infer.engine.dspark.verify_scheduler import (
     schedule_verify_lengths,
     survival_probabilities,
 )
 from mini_infer.engine.model_runner import ModelRunner
+from mini_infer.engine.proposer import DraftProposer, DraftState, verify_proposal
 from mini_infer.engine.sampler import sample, sample_batch, sample_tokens
-from mini_infer.engine.tokenizer import TextStream
+from mini_infer.engine.stop_sequences import StopSequenceMatcher
+from mini_infer.engine.tokenizer import TextStream, Tokenizer
 from mini_infer.exceptions import EngineNotRunningError, OutOfMemoryError
 from mini_infer.scheduler.load import SchedulerLoad
 from mini_infer.scheduler.request_state import (
@@ -180,26 +177,45 @@ class ContinuousScheduler:
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         trace_out: str | None = None,
         dspark: DSparkSpec | None = None,
+        proposer: DraftProposer | None = None,
         async_sampling: bool | None = None,
+        preemption_mode: Literal["cancel", "recompute", "swap"] = "cancel",
     ) -> None:
-        # Prefix-cache hits skip the forward, so they give no tapped hidden
-        # states, and the short context breaks (INV). See ADR-031.
-        if dspark is not None and runner.block_pool.prefix_cache is not None:
+        if preemption_mode not in {"cancel", "recompute", "swap"}:
             raise ValueError(
-                "DSpark speculative decoding cannot run with a prefix cache: "
+                f"preemption_mode must be 'cancel', 'recompute', or 'swap'; got {preemption_mode!r}"
+            )
+        if preemption_mode == "swap" and runner.block_pool.host_pool is None:
+            raise ValueError(
+                "preemption_mode='swap' requires a BlockPool with an attached HostBlockPool"
+            )
+        if dspark is not None and proposer is not None:
+            raise ValueError("pass either dspark or proposer, not both")
+        active_proposer: DraftProposer | None = dspark if dspark is not None else proposer
+        # Prefix-cache hits skip the forward, so they give no tapped hidden
+        # states for proposers that depend on taps (such as DSpark; ADR-031).
+        if (
+            active_proposer is not None
+            and active_proposer.requires_hidden_state_taps
+            and runner.block_pool.prefix_cache is not None
+        ):
+            raise ValueError(
+                "speculative decoding with hidden-state taps cannot run with a prefix cache: "
                 "cached prompt positions never produce the tapped hidden states "
                 "the drafter needs. Construct the runner with prefix_cache=False."
             )
-        # Without this guard, the first speculating forward raises a TypeError
-        # that kills the engine thread and every in-flight request.
-        if dspark is not None and not runner.supports_hidden_state_taps:
+        if (
+            active_proposer is not None
+            and active_proposer.requires_hidden_state_taps
+            and not runner.supports_hidden_state_taps
+        ):
             raise ValueError(
-                f"DSpark speculative decoding needs a target whose forward accepts "
-                f"tap_layers/hidden_state_sink; {type(runner).__name__}'s model does not. "
-                "Qwen3 is the family that supports it today."
+                f"speculative decoding with hidden-state taps needs a target whose forward "
+                f"accepts tap_layers/hidden_state_sink; {type(runner).__name__} does not."
             )
         self._runner = runner
-        self._dspark = dspark
+        self._proposer = active_proposer
+        self._preemption_mode: Literal["cancel", "recompute", "swap"] = preemption_mode
         self._max_concurrent = max_concurrent
         self._decode_headroom = decode_headroom_blocks
         self._chunk_size = chunk_size
@@ -214,6 +230,7 @@ class ContinuousScheduler:
         # The ids of the last forward while the host has not read them.
         self._deferred: _DeferredTokens | None = None
         self._waiting: queue.Queue[RunningRequest] = queue.Queue()
+        self._preempted: deque[RunningRequest] = deque()
         self._running: list[RunningRequest] = []
         self._batched_cache: PagedKVCache | None = None
         # Slot lengths before the packed forward, for `_roll_back_partial_append`.
@@ -234,6 +251,11 @@ class ContinuousScheduler:
         self._trace_out = trace_out
         self._trace_events: list[dict[str, object]] | None = [] if trace_out is not None else None
         self._trace_t0: float | None = None
+
+    @property
+    def tokenizer(self) -> Tokenizer:
+        """Return the tokenizer of the underlying runner."""
+        return self._runner.tokenizer
 
     @property
     def is_running(self) -> bool:
@@ -334,6 +356,13 @@ class ContinuousScheduler:
         """
         self._deferred = None
         leftover = [r for r in self._running if r.state != RequestState.DONE]
+        host_pool = self._runner.block_pool.host_pool
+        while self._preempted:
+            preempted_req = self._preempted.popleft()
+            if preempted_req.swapped_slot is not None and host_pool is not None:
+                host_pool.free_swapped_blocks(preempted_req.swapped_slot.host_block_ids)
+                preempted_req.swapped_slot = None
+            leftover.append(preempted_req)
         while True:
             try:
                 leftover.append(self._waiting.get_nowait())
@@ -385,7 +414,7 @@ class ContinuousScheduler:
                     logger.warning("engine OOM during step; preempting youngest in-flight request")
                     self._preempt_on_oom()
                 # When fully idle, wait briefly so we don't spin the CPU.
-                if not self._running and self._waiting.empty():
+                if not self._running and not self._preempted and self._waiting.empty():
                     self._stop_event.wait(timeout=self.IDLE_SLEEP_SECONDS)
         except Exception:
             logger.exception("engine thread crashed")
@@ -419,8 +448,63 @@ class ContinuousScheduler:
             return
         # `_running` preserves admission order; youngest is at the back.
         victim = candidates[-1]
-        self._finish(victim, "cancelled")
-        self._reap_done()
+        alive_count = sum(1 for r in self._running if r.state != RequestState.DONE)
+        if self._preemption_mode == "cancel" or alive_count <= 1:
+            self._finish(victim, "cancelled")
+            self._reap_done()
+            return
+        if self._preemption_mode == "swap":
+            if self._preempt_swap(victim):
+                return
+            logger.warning("host pool full during swap preemption; falling back to recompute")
+        self._preempt_recompute(victim)
+
+    def _evict_running_slot(self, victim: RunningRequest) -> None:
+        """Remove `victim` from `self._running` and shift later `batch_idx` values."""
+        old_idx = victim.batch_idx
+        self._running.remove(victim)
+        victim.batch_idx = None
+        victim.spec = None
+        self._deferred = None
+        if old_idx is not None:
+            for surviving in self._running:
+                if surviving.batch_idx is not None and surviving.batch_idx > old_idx:
+                    surviving.batch_idx -= 1
+        if not self._running and self._batched_cache is not None:
+            self._batched_cache = None
+
+    def _preempt_swap(self, victim: RunningRequest) -> bool:
+        """Move `victim`'s KV blocks to `HostBlockPool` and park it in `_preempted`."""
+        if self._batched_cache is None or victim.batch_idx is None:
+            return False
+        slot_len = self._batched_cache.seq_lens_list()[victim.batch_idx]
+        if slot_len == 0:
+            self._batched_cache.remove_request(victim.batch_idx)
+            self._evict_running_slot(victim)
+            victim.state = RequestState.WAITING
+            self._preempted.appendleft(victim)
+            return True
+        try:
+            swapped = self._batched_cache.swap_out_slot(victim.batch_idx)
+        except OutOfMemoryError:
+            return False
+        self._evict_running_slot(victim)
+        victim.swapped_slot = swapped
+        self._preempted.appendleft(victim)
+        return True
+
+    def _preempt_recompute(self, victim: RunningRequest) -> None:
+        """Drop `victim`'s GPU KV blocks and re-queue it to re-prefill its history."""
+        if self._batched_cache is not None and victim.batch_idx is not None:
+            self._batched_cache.remove_request(victim.batch_idx)
+        self._evict_running_slot(victim)
+        victim.last_logits = None
+        victim.tokens_prefilled = 0
+        if victim.tokens_generated:
+            victim.recompute_prefill_ids = [*victim.prompt_token_ids, *victim.tokens_generated]
+            victim.pending_decode_tokens = None
+        victim.state = RequestState.WAITING
+        self._preempted.appendleft(victim)
 
     def _roll_back_partial_append(self) -> None:
         """Return every slot to the length it had before the forward that raised.
@@ -488,6 +572,16 @@ class ContinuousScheduler:
                 RequestState.DECODING,
             )
         ]
+        # A swapped-in DECODING request rejoined `_running` inside `_admit_waiting`
+        # after `_sample_decoders` ran; carry over its already-emitted pending tokens.
+        for req in alive:
+            if (
+                req.state == RequestState.DECODING
+                and id(req) not in sampled_decode_tokens
+                and req.pending_decode_tokens is not None
+            ):
+                sampled_decode_tokens[id(req)] = req.pending_decode_tokens
+
         # The batch is final only after admission, so the verify lengths come last.
         self._schedule_verify_lengths(alive, sampled_decode_tokens, draft_seconds)
 
@@ -556,10 +650,11 @@ class ContinuousScheduler:
                 req.state != RequestState.DECODING
                 or req.spec is not None
                 or req.pending_decode_tokens is not None
+                or bool(req.request.sampling_params.logits_processors)
                 or deferred.row_of(req) is None
             ):
                 return False
-        return len(alive) >= self._max_concurrent or self._waiting.empty()
+        return len(alive) >= self._max_concurrent or (not self._preempted and self._waiting.empty())
 
     def _async_decode_step(self, step_start: float) -> None:
         """A decode step that starts before the host reads the tokens it feeds.
@@ -622,7 +717,9 @@ class ContinuousScheduler:
         decoders = [
             (index, req)
             for index, req in enumerate(alive)
-            if req.state == RequestState.DECODING and req.spec is None
+            if req.state == RequestState.DECODING
+            and req.spec is None
+            and not req.request.sampling_params.logits_processors
         ]
         if not decoders:
             return None
@@ -690,10 +787,75 @@ class ContinuousScheduler:
         """
         block_pool = self._runner.block_pool
         prefix_cache = block_pool.prefix_cache
+        host_pool = block_pool.host_pool
+        block_size = block_pool.block_size
         # Count seated requests only. A request that admission ends on the spot
         # (cancelled, empty, or rejected) holds no slot and must not block the
         # waiter behind it.
         seated = sum(1 for r in self._running if r.state != RequestState.DONE)
+
+        # Resume preempted (swapped or recompute) requests ahead of new arrivals.
+        while seated < self._max_concurrent and self._preempted:
+            resuming = self._preempted[0]
+            if resuming.cancel_event.is_set():
+                self._preempted.popleft()
+                if resuming.swapped_slot is not None and host_pool is not None:
+                    host_pool.free_swapped_blocks(resuming.swapped_slot.host_block_ids)
+                    resuming.swapped_slot = None
+                self._finish(resuming, "cancelled")
+                self._running.append(resuming)
+                continue
+
+            available_blocks = block_pool.num_free_blocks
+            if prefix_cache is not None:
+                available_blocks += prefix_cache.num_evictable
+
+            if resuming.swapped_slot is not None:
+                swapped = resuming.swapped_slot
+                needed = len(swapped.host_block_ids)
+                if needed > block_pool.num_blocks:
+                    self._preempted.popleft()
+                    if host_pool is not None:
+                        host_pool.free_swapped_blocks(swapped.host_block_ids)
+                    resuming.swapped_slot = None
+                    self._finish(resuming, "cancelled")
+                    self._running.append(resuming)
+                    continue
+                required = min(block_pool.num_blocks, needed + self._decode_headroom)
+                if available_blocks < required:
+                    return
+                if self._batched_cache is None:
+                    self._batched_cache = PagedKVCache(block_pool)
+                resuming.batch_idx = self._batched_cache.swap_in_slot(swapped)
+                resuming.swapped_slot = None
+                self._preempted.popleft()
+                self._running.append(resuming)
+                seated += 1
+                continue
+
+            prefill_ids = (
+                resuming.recompute_prefill_ids
+                if resuming.recompute_prefill_ids is not None
+                else resuming.prompt_token_ids
+            )
+            needed = math.ceil(len(prefill_ids) / block_size)
+            if needed > block_pool.num_blocks:
+                self._preempted.popleft()
+                self._finish(resuming, "cancelled")
+                self._running.append(resuming)
+                continue
+            required = min(block_pool.num_blocks, needed + self._decode_headroom)
+            if available_blocks < required:
+                return
+            if self._batched_cache is None:
+                self._batched_cache = PagedKVCache(block_pool)
+            resuming.batch_idx = self._batched_cache.add_request_slot(prompt_token_ids=prefill_ids)
+            resuming.tokens_prefilled = self._batched_cache.seq_lens_list()[resuming.batch_idx]
+            resuming.state = RequestState.PREFILLING
+            self._preempted.popleft()
+            self._running.append(resuming)
+            seated += 1
+
         while seated < self._max_concurrent:
             try:
                 running = self._waiting.get_nowait()
@@ -706,7 +868,13 @@ class ContinuousScheduler:
                 self._running.append(running)
                 continue
 
-            running.prompt_token_ids = self._runner.tokenizer.encode(running.request.prompt)
+            if running.request.prompt_token_ids is not None:
+                running.prompt_token_ids = list(running.request.prompt_token_ids)
+            else:
+                running.prompt_token_ids = self._runner.tokenizer.encode(running.request.prompt)
+
+            if running.request.sampling_params.stop:
+                running.stop_matcher = StopSequenceMatcher(running.request.sampling_params.stop)
 
             # An empty prompt fails an assertion in `_packed_forward`, which kills
             # the engine thread. Finish it here with no output, as
@@ -725,10 +893,10 @@ class ContinuousScheduler:
             )
             required_blocks = plain_blocks
             if running.spec is not None:
-                assert self._dspark is not None
+                assert self._proposer is not None
                 # Truncation frees the rejected positions of each round, so only
                 # the verify window in flight needs extra blocks. See ADR-031.
-                spec_blocks = math.ceil((self._dspark.block_size + 1) / block_size) + 1
+                spec_blocks = math.ceil((self._proposer.max_draft_tokens + 1) / block_size) + 1
                 if plain_blocks + spec_blocks > block_pool.num_blocks:
                     # Speculation must never refuse a request that the plain path can serve.
                     logger.info(
@@ -783,32 +951,11 @@ class ContinuousScheduler:
             self._running.append(running)
             seated += 1
 
-    def _spec_state_for(self, running: RunningRequest) -> SpecDecodeState | None:
-        """Decide at admission whether this request speculates. None means plain.
-
-        A request with top-k or top-p runs plain, because the spec path applies
-        temperature only, not the filter. A prompt over `max_spec_prompt_tokens`
-        runs plain, because its injected context grows with the prompt outside
-        the block pool. Both log at INFO: they change latency, not output.
-        """
-        if self._dspark is None:
+    def _spec_state_for(self, running: RunningRequest) -> DraftState | None:
+        """Decide at admission whether this request speculates. None means plain."""
+        if self._proposer is None:
             return None
-        params = running.request.sampling_params
-        if params.top_k > 0 or params.top_p < 1.0:
-            logger.info(
-                "request not speculating: top_k=%d top_p=%.3f need the plain sampling path",
-                params.top_k,
-                params.top_p,
-            )
-            return None
-        if len(running.prompt_token_ids) > self._dspark.max_spec_prompt_tokens:
-            logger.info(
-                "request not speculating: prompt length %d exceeds max_spec_prompt_tokens=%d",
-                len(running.prompt_token_ids),
-                self._dspark.max_spec_prompt_tokens,
-            )
-            return None
-        return SpecDecodeState(draft_cache=self._dspark.new_draft_cache(), stats=DSparkStats())
+        return self._proposer.init_state(running.prompt_token_ids, running.request.sampling_params)
 
     def _sample_decoders(self) -> dict[int, list[int]]:
         """Sample the next token for each DECODING request and emit it.
@@ -843,7 +990,15 @@ class ContinuousScheduler:
         to_sample = [r for r in fresh if id(r) not in next_tokens]
         if to_sample:
             logits = torch.stack([self._fresh_logits(r) for r in to_sample])
-            tokens = sample_batch(logits, [r.request.sampling_params for r in to_sample])
+            params = [r.request.sampling_params for r in to_sample]
+            if any(p.logits_processors for p in params):
+                tokens = sample_batch(
+                    logits,
+                    params,
+                    generated_ids=[r.tokens_generated for r in to_sample],
+                )
+            else:
+                tokens = sample_batch(logits, params)
             next_tokens.update({id(r): token for r, token in zip(to_sample, tokens, strict=True)})
         for req in decoders:
             if req.pending_decode_tokens is not None:
@@ -856,7 +1011,7 @@ class ContinuousScheduler:
         return sampled
 
     def _consume_token(self, req: RunningRequest, next_token: int) -> bool:
-        """Emit a sampled token, or finish the request on EOS or `max_tokens`.
+        """Emit a sampled token, or finish the request on EOS, stop string, or `max_tokens`.
 
         Returns True when the request keeps decoding.
         """
@@ -864,7 +1019,9 @@ class ContinuousScheduler:
             self._finish(req, "stop")
             return False
         req.tokens_generated.append(next_token)
-        self._emit_new_text(req, 1)
+        if self._emit_new_text(req, 1):
+            self._finish(req, "stop")
+            return False
         if len(req.tokens_generated) >= req.request.max_tokens:
             self._finish(req, "length")
             return False
@@ -875,20 +1032,22 @@ class ContinuousScheduler:
         assert req.last_logits is not None, "a decoder without pending tokens has logits"
         return req.last_logits
 
-    def _emit_new_text(self, req: RunningRequest, num_tokens: int) -> None:
+    def _emit_new_text(self, req: RunningRequest, num_tokens: int) -> bool:
         """Emit the text of the last `num_tokens` ids of `req` as ONE step.
 
-        The request's `TextStream` decodes the new ids with a short window of
-        the ids before them, so the cost of a step does not grow with the
-        output. A tokenizer without a streaming backend re-decodes all the ids
-        and the step carries the new suffix.
+        Returns True when a configured stop sequence matches the output.
         """
         stream = req.text_stream
         if stream is None:
             stream = req.text_stream = self._text_stream()
         delta = stream.push(req.tokens_generated[-num_tokens:])
         req.last_text = stream.text
+        if req.stop_matcher is not None:
+            safe_delta, stopped = req.stop_matcher.push(delta)
+            self._emit(req, GenerationStep(text=safe_delta, num_tokens=num_tokens))
+            return stopped
         self._emit(req, GenerationStep(text=delta, num_tokens=num_tokens))
+        return False
 
     def _text_stream(self) -> TextStream:
         """A fresh `TextStream` of the runner's tokenizer, or of its plain `decode`."""
@@ -906,9 +1065,9 @@ class ContinuousScheduler:
         clamped drafted block. A request with no anchor yet (prefill ended last
         step) samples and emits its anchor like a plain decoder, then drafts in
         the same step. A retry after a recoverable OOM reuses its proposal,
-        because a second draft folds the context in twice and breaks (INV).
+        because a second draft breaks stateful proposers such as DSpark.
         """
-        if self._dspark is None:
+        if self._proposer is None:
             return {}
         out: dict[int, list[int]] = {}
         tokenizer = self._runner.tokenizer
@@ -920,61 +1079,54 @@ class ContinuousScheduler:
             assert req.batch_idx is not None
 
             if spec.anchor is None:
-                # The tapped rows of the prompt chunks become the round-1 context.
-                assert spec.context_parts, "spec request reached DECODING with no tapped context"
-                spec.context = (
-                    torch.cat(spec.context_parts, dim=1)
-                    if len(spec.context_parts) > 1
-                    else spec.context_parts[0]
-                )
-                spec.context_parts.clear()
+                self._proposer.on_prefill_done(spec)
 
                 assert req.last_logits is not None
-                anchor = sample(req.last_logits, req.request.sampling_params)
+                anchor = sample(
+                    req.last_logits,
+                    req.request.sampling_params,
+                    generated_ids=req.tokens_generated,
+                )
                 if anchor == tokenizer.eos_token_id:
                     self._finish(req, "stop")
                     continue
                 req.tokens_generated.append(anchor)
-                self._emit_new_text(req, 1)
+                if self._emit_new_text(req, 1):
+                    self._finish(req, "stop")
+                    continue
                 if len(req.tokens_generated) >= req.request.max_tokens:
                     self._finish(req, "length")
                     continue
                 spec.anchor = anchor
                 spec.start = self._batched_cache.seq_lens_list()[req.batch_idx]
 
-            assert spec.start is not None and spec.context is not None
-            assert spec.anchor is not None
+            assert spec.start is not None and spec.anchor is not None
             target_len = self._batched_cache.seq_lens_list()[req.batch_idx]
             assert spec.start == target_len, (
                 f"spec.start={spec.start} disagrees with target slot length {target_len}"
             )
 
             if not (spec.drafted_for_start == spec.start and spec.offered is not None):
-                # The drafter's RoPE uses an unsliced cos/sin table, so (INV) is a
-                # precondition of drafting. On the reuse path the fold into the
-                # draft cache already happened, so the check lives only here.
-                # A violation fails later with no recovery.
-                assert target_len == spec.draft_cache.get_seq_length() + spec.context.shape[1], (
-                    f"(INV) target_slot_seq_len={target_len} != "
-                    f"draft_cache_len={spec.draft_cache.get_seq_length()} + "
-                    f"context_rows={spec.context.shape[1]}"
-                )
                 room = req.request.max_tokens - len(req.tokens_generated)
-                offered, confidence, draft_probs = self._dspark.propose(
+                max_draft = max(0, room - 1)
+                proposal = self._proposer.draft(
+                    spec,
+                    prompt_token_ids=req.prompt_token_ids,
+                    generated_ids=req.tokens_generated,
                     anchor=spec.anchor,
-                    context=spec.context,
                     start=spec.start,
-                    draft_cache=spec.draft_cache,
+                    max_draft=max_draft,
                     temperature=req.request.sampling_params.temperature,
                 )
                 # Clamp so the verify forward appends no K/V that cannot commit.
                 # The bonus token takes one place of `room`.
-                spec.offered = offered[: max(0, room - 1)]
-                spec.room_clamped = len(spec.offered) < len(offered)
-                spec.confidence = confidence
-                spec.draft_probs = draft_probs
+                spec.offered = proposal.tokens[:max_draft]
+                spec.room_clamped = len(spec.offered) < len(proposal.tokens)
+                spec.confidence = proposal.confidence
+                spec.draft_probs = proposal.draft_probs
                 spec.drafted_for_start = spec.start
-                spec.stats.n_drafter_forwards += 1
+                if proposal.ran_drafter_forward:
+                    spec.stats.n_drafter_forwards += 1
 
             assert spec.offered is not None
             out[id(req)] = [spec.anchor, *spec.offered]
@@ -982,7 +1134,12 @@ class ContinuousScheduler:
 
     def _chunk_end(self, req: RunningRequest) -> int:
         """The end of the prompt chunk that a prefilling request feeds to the next forward."""
-        return min(req.tokens_prefilled + self._chunk_size, len(req.prompt_token_ids))
+        active_prefill_ids = (
+            req.recompute_prefill_ids
+            if req.recompute_prefill_ids is not None
+            else req.prompt_token_ids
+        )
+        return min(req.tokens_prefilled + self._chunk_size, len(active_prefill_ids))
 
     def _schedule_verify_lengths(
         self,
@@ -1003,7 +1160,7 @@ class ContinuousScheduler:
         up with `offered`. A retry after a recoverable OOM schedules the kept
         prefix again, and a second cut can only shorten it.
         """
-        if self._dspark is None or self._dspark.capacity is None:
+        if not isinstance(self._proposer, DSparkSpec) or self._proposer.capacity is None:
             return
         speculators = [r for r in alive if r.spec is not None and r.spec.offered is not None]
         if not speculators:
@@ -1031,7 +1188,7 @@ class ContinuousScheduler:
             survival,
             base_tokens=base_tokens,
             base_tau=base_tau,
-            curve=self._dspark.capacity,
+            curve=self._proposer.capacity,
             fixed_seconds=fixed_seconds,
         )
         for req, length in zip(speculators, lengths, strict=True):
@@ -1073,6 +1230,11 @@ class ContinuousScheduler:
             # `_running` in slot order. A mismatch writes K/V at another request's positions.
             assert req.batch_idx is not None and req.batch_idx == index
             if req.state in (RequestState.PREFILLING, RequestState.CHUNKED_PREFILLING):
+                active_prefill_ids = (
+                    req.recompute_prefill_ids
+                    if req.recompute_prefill_ids is not None
+                    else req.prompt_token_ids
+                )
                 chunk_start = req.tokens_prefilled
                 # The slot length and the prefill counter advance together. A slot
                 # ahead of its counter holds positions that an append claimed and
@@ -1081,7 +1243,7 @@ class ContinuousScheduler:
                     f"prefill at {chunk_start} disagrees with slot length "
                     f"{cache_seq_lens[req.batch_idx]}"
                 )
-                chunk_tokens = req.prompt_token_ids[chunk_start : self._chunk_end(req)]
+                chunk_tokens = active_prefill_ids[chunk_start : self._chunk_end(req)]
                 # With no rows, the last-position slice reads a neighbor's logits.
                 # Admission and the prefix cache keep at least one token here.
                 assert chunk_tokens, "prefilling request contributed no tokens"
@@ -1096,22 +1258,28 @@ class ContinuousScheduler:
                 cu_seqlens_q.append(cu_seqlens_q[-1] + len(next_tokens))
                 position_offsets.append(cache_seq_lens[req.batch_idx])
 
-        # Tap hidden states only when a request speculates. The sink covers every
-        # request's rows. With no speculator, no tap kwargs go in, so other models
-        # keep working.
+        # Tap hidden states only when a speculating request needs them. Verify
+        # steps also need all rows of `packed_logits`, not just the last rows.
         sink: dict[int, torch.Tensor] | None = None
         self._pre_forward_seq_lens = cache_seq_lens
-        if self._dspark is not None and any(r.spec is not None for r in alive):
+        needs_taps = (
+            self._proposer is not None
+            and self._proposer.requires_hidden_state_taps
+            and any(r.spec is not None for r in alive)
+        )
+        needs_all_rows = any(r.spec is not None and r.spec.offered is not None for r in alive)
+        if needs_taps:
             sink = {}
+            assert self._proposer is not None
             packed_logits = self._runner.forward_step_packed(
                 self._batched_cache,
                 packed_input_ids,
                 cu_seqlens_q,
                 position_offsets,
-                tap_layers=self._dspark.tap_layers,
+                tap_layers=self._proposer.tap_layers,
                 hidden_state_sink=sink,
             )
-        elif self._last_rows_only:
+        elif self._last_rows_only and not needs_all_rows:
             packed_logits = self._runner.forward_step_packed(
                 self._batched_cache,
                 packed_input_ids,
@@ -1128,7 +1296,7 @@ class ContinuousScheduler:
         self._pre_forward_seq_lens = None
         # The row boundaries of `packed_logits`: one row per request when the
         # runner returned the last rows only, else the query boundaries.
-        if sink is None and self._last_rows_only:
+        if not needs_taps and not needs_all_rows and self._last_rows_only:
             logit_rows = list(range(len(alive) + 1))
         else:
             logit_rows = cu_seqlens_q
@@ -1140,19 +1308,21 @@ class ContinuousScheduler:
                 tokens_added = cu_seqlens_q[index + 1] - cu_seqlens_q[index]
                 req.tokens_prefilled += tokens_added
                 if req.spec is not None:
-                    # `context_window` clones the rows, so they do not pin the
-                    # whole packed activation.
-                    assert sink is not None and self._dspark is not None
-                    req.spec.context_parts.append(
-                        context_window(
-                            sink,
-                            self._dspark.ordered_taps,
-                            cu_seqlens_q[index],
-                            cu_seqlens_q[index + 1],
-                        )
+                    assert self._proposer is not None
+                    self._proposer.on_prefill_chunk(
+                        req.spec,
+                        sink,
+                        cu_seqlens_q[index],
+                        cu_seqlens_q[index + 1],
                     )
-                if req.tokens_prefilled == len(req.prompt_token_ids):
+                active_prefill_len = (
+                    len(req.recompute_prefill_ids)
+                    if req.recompute_prefill_ids is not None
+                    else len(req.prompt_token_ids)
+                )
+                if req.tokens_prefilled == active_prefill_len:
                     req.state = RequestState.DECODING
+                    req.recompute_prefill_ids = None
                     req.last_logits = packed_logits[0, last_pos, :]
                 else:
                     req.state = RequestState.CHUNKED_PREFILLING
@@ -1180,14 +1350,14 @@ class ContinuousScheduler:
         garbage. Unlike `run_greedy`, the scheduler does not emit EOS. Like it,
         the scheduler clamps the commit to `max_tokens`.
         """
-        if self._dspark is None:
+        if self._proposer is None:
             return
         tokenizer = self._runner.tokenizer
         for index, req in enumerate(alive):
             spec = req.spec
             if spec is None or spec.offered is None:
                 continue
-            assert spec.start is not None and spec.draft_probs is not None
+            assert spec.start is not None
             assert req.batch_idx is not None and self._batched_cache is not None
 
             lo = cu_seqlens_q[index]
@@ -1199,7 +1369,7 @@ class ContinuousScheduler:
             )
             window = packed_logits[:, lo : lo + width, :]
 
-            accepted, bonus = verify_block(
+            accepted, bonus = verify_proposal(
                 window,
                 offered=spec.offered,
                 draft_probs=spec.draft_probs,
@@ -1226,11 +1396,12 @@ class ContinuousScheduler:
                     hit_eos = True
                     break
                 emitted.append(tok)
+            hit_stop = False
             if emitted:
                 req.tokens_generated.extend(emitted)
-                self._emit_new_text(req, len(emitted))
+                hit_stop = self._emit_new_text(req, len(emitted))
 
-            if hit_eos:
+            if hit_stop or hit_eos:
                 self._finish(req, "stop")
                 continue
             if len(req.tokens_generated) >= req.request.max_tokens:
@@ -1242,10 +1413,14 @@ class ContinuousScheduler:
             new_start = spec.start + len(emitted)
             self._batched_cache.truncate_to(req.batch_idx, new_start)
 
-            # The next context is the committed rows only (anchor plus accepted).
-            # It REPLACES the old context, as in `deepspec`.
-            assert sink is not None and self._dspark is not None
-            spec.context = context_window(sink, self._dspark.ordered_taps, lo, lo + accepted + 1)
+            self._proposer.on_verify(
+                spec,
+                accepted=accepted,
+                bonus=bonus,
+                new_start=new_start,
+                sink=sink,
+                lo=lo,
+            )
             spec.anchor = bonus
             spec.start = new_start
             spec.offered = None
@@ -1295,9 +1470,13 @@ class ContinuousScheduler:
         Summarize speculator stats before the reap drops `spec` and before the
         terminal-step put, which publishes the summary to the API thread.
         """
+        if req.stop_matcher is not None:
+            remainder = req.stop_matcher.flush()
+            if remainder:
+                self._emit(req, GenerationStep(text=remainder, num_tokens=0))
         if req.spec is not None:
-            assert self._dspark is not None
-            req.spec_summary = req.spec.stats.summary(self._dspark.block_size)
+            assert self._proposer is not None
+            req.spec_summary = req.spec.stats.summary(self._proposer.max_draft_tokens)
         req.finish_reason = reason
         req.state = RequestState.DONE
         terminal = GenerationStep(text="", finish_reason=reason)

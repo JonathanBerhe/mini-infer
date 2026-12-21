@@ -788,6 +788,25 @@ class MistralGDPAttention(nn.Module):
         return out
 
 
+def _topk_lower_index_on_ties(scores: torch.Tensor, k: int) -> torch.Tensor:
+    """Return `scores.topk(k).indices` breaking equal scores toward the lower index.
+
+    Packs each fp32 score into an order-preserving signed int32 in the high
+    32 bits and `width - 1 - index` in the low 32 bits of an int64 key. Equal
+    scores (such as multiple `0.0` values after ReLU) then select the same
+    indices regardless of buffer width or platform sort order, with zero host
+    syncs.
+    """
+    width = scores.shape[-1]
+    bits = (scores.float() + 0.0).contiguous().view(torch.int32)
+    ordered = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    tie_break = (width - 1 - torch.arange(width, device=scores.device, dtype=torch.int64)).view(
+        *([1] * (scores.ndim - 1)), width
+    )
+    keys = (ordered.to(torch.int64) << 32) | tie_break
+    return torch.topk(keys, k, dim=-1, largest=True, sorted=True).indices
+
+
 class MistralLarge5Indexer(nn.Module):
     """DSA lightning indexer for Mistral 5 Sparse MQA layers (NoPE)."""
 
@@ -843,7 +862,7 @@ class MistralLarge5Indexer(nn.Module):
         per_head = functional.relu(raw_scores.float())
         scores = (per_head * w_tile.unsqueeze(-1)).sum(dim=2)
         scores = scores.masked_fill(~valid_tile, float("-inf"))
-        top_indices = scores.topk(self.index_topk, dim=-1).indices
+        top_indices = _topk_lower_index_on_ties(scores, self.index_topk)
         top_valid = valid_tile.gather(-1, top_indices)
         return top_indices, top_valid
 
