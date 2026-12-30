@@ -59,6 +59,7 @@ from mini_infer.engine.tpu_compiled_state_decode import (
     supports_tpu_compiled_state_decode,
 )
 from mini_infer.exceptions import EngineNotRunningError
+from mini_infer.scheduler.load import SchedulerLoad
 from mini_infer.scheduler.request_state import (
     FinishReason,
     GenerationResult,
@@ -198,6 +199,20 @@ class StateCacheContinuousScheduler:
     def is_running(self) -> bool:
         """Whether the engine thread is alive, so False after a crash."""
         return self._thread is not None and self._thread.is_alive()
+
+    def load_stats(self) -> SchedulerLoad:
+        """Return queue lengths and batch-slot use for `/metrics` and overload checks.
+
+        Safe to call from any thread without a lock. A value can be one step old.
+        """
+        running = sum(1 for slot in list(self._slots) if slot is not None)
+        return SchedulerLoad(
+            num_waiting=self._waiting.qsize(),
+            num_running=running,
+            kv_cache_usage=running / self._max_batch_size,
+            block_size=self._max_seq_len,
+            num_blocks=self._max_batch_size,
+        )
 
     def submit(self, request: Request) -> RequestHandle:
         """Enqueue a request. Its handle raises `EngineNotRunningError` if the thread dies."""

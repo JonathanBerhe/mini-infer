@@ -1,0 +1,94 @@
+# Reference LiteLLM Proxy configuration for hybrid local + cloud-burst mini-infer.
+# See docs/litellm.md and docs/decisions/ADR-069-litellm-hybrid-burst-worker.md.
+#
+# Start LiteLLM Proxy with:
+#   litellm --config scripts/deploy/litellm_config.yaml --port 4000
+
+model_list:
+  # ---------------------------------------------------------------------------
+  # 1. Burst-capable team model: local GPU first, spill to Modal GPU on 429.
+  # ---------------------------------------------------------------------------
+  - model_name: team-coder
+    litellm_params:
+      model: openai/qwen-coder
+      api_base: os.environ/LOCAL_MINI_INFER_URL
+      api_key: os.environ/LOCAL_MINI_INFER_API_KEY
+      order: 1
+      timeout: 15
+      # Tell the local worker to return HTTP 429 when KV usage or waiting queue
+      # reaches its configured limit so LiteLLM spills immediately to order: 2.
+      extra_headers:
+        X-Mini-Infer-Reject-On-Overload: "1"
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+    model_info:
+      mode: chat
+
+  - model_name: team-coder
+    litellm_params:
+      model: openai/qwen-coder
+      api_base: os.environ/MODAL_MINI_INFER_URL
+      api_key: os.environ/MODAL_MINI_INFER_API_KEY
+      order: 2
+      # Longer timeout covers Modal container cold start from the hf-cache Volume.
+      timeout: 120
+      # Optional cost estimate for LiteLLM spend dashboards (adjust to your GPU rate).
+      input_cost_per_token: 0.0000003
+      output_cost_per_token: 0.0000006
+    model_info:
+      mode: chat
+
+  # Optional warm daytime GCP TPU overflow tier (uncomment to add alongside Modal).
+  # - model_name: team-coder
+  #   litellm_params:
+  #     model: openai/qwen-coder
+  #     api_base: os.environ/GCP_TPU_MINI_INFER_URL
+  #     api_key: os.environ/GCP_TPU_MINI_INFER_API_KEY
+  #     order: 2
+  #     timeout: 60
+  #     input_cost_per_token: 0.0000002
+  #     output_cost_per_token: 0.0000004
+  #   model_info:
+  #     mode: chat
+
+  # ---------------------------------------------------------------------------
+  # 2. Local-only privacy alias: never leaves on-premises hardware.
+  #    Omits X-Mini-Infer-Reject-On-Overload so requests queue locally instead
+  #    of receiving HTTP 429 during peak load.
+  # ---------------------------------------------------------------------------
+  - model_name: team-coder-local
+    litellm_params:
+      model: openai/qwen-coder
+      api_base: os.environ/LOCAL_MINI_INFER_URL
+      api_key: os.environ/LOCAL_MINI_INFER_API_KEY
+      order: 1
+      timeout: 60
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+    model_info:
+      mode: chat
+
+  # ---------------------------------------------------------------------------
+  # 3. Large-model capability tier hosted on GCP TPU or multi-GPU Modal.
+  # ---------------------------------------------------------------------------
+  - model_name: team-deep
+    litellm_params:
+      model: openai/team-deep
+      api_base: os.environ/CLOUD_DEEP_MINI_INFER_URL
+      api_key: os.environ/CLOUD_DEEP_MINI_INFER_API_KEY
+      order: 1
+      timeout: 120
+      input_cost_per_token: 0.0000010
+      output_cost_per_token: 0.0000020
+    model_info:
+      mode: chat
+
+router_settings:
+  routing_strategy: least-busy
+  num_retries: 2
+  # Keep cooldown short so local GPUs reclaim traffic quickly after a spike.
+  cooldown_time: 5
+  allowed_fails: 1
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

@@ -45,6 +45,7 @@ from mini_infer.engine.model_runner import ModelRunner
 from mini_infer.engine.stop_sequences import StopSequenceMatcher
 from mini_infer.engine.tokenizer import Tokenizer
 from mini_infer.exceptions import EngineNotRunningError, OutOfMemoryError
+from mini_infer.scheduler.load import SchedulerLoad
 from mini_infer.scheduler.request_state import (
     GenerationResult,
     GenerationStep,
@@ -136,6 +137,7 @@ class PDScheduler:
         #   decode pool fills up, the prefill thread blocks on `put` and
         #   stops admitting from `_waiting`.
         self._prefilling: list[RunningRequest] = []
+        self._active_prefill: int = 0
         self._decoding: dict[int, RunningRequest] = {}
         self._handoffs: dict[int, KVHandoff] = {}
         self._session: DecodeSession | None = None
@@ -275,12 +277,40 @@ class PDScheduler:
             end(r)
         self._session = None
         self._handoff_queue = None
+        self._active_prefill = 0
 
     @property
     def is_running(self) -> bool:
         """True only while every engine thread lives. One dead thread stalls every request."""
         threads = self._engine_threads()
         return bool(threads) and all(t.is_alive() for t in threads)
+
+    def load_stats(self) -> SchedulerLoad:
+        """Return queue lengths and KV-cache use for `/metrics` and overload checks.
+
+        Safe to call from any thread without a lock. A value can be one step old.
+        """
+        pool = self._runner.block_pool
+        prefix_cache = pool.prefix_cache
+        free_blocks = pool.num_free_blocks
+        if prefix_cache is not None:
+            free_blocks += prefix_cache.num_evictable
+        handoff_queue = self._handoff_queue
+        handoffs = handoff_queue.qsize() if handoff_queue is not None else 0
+        running = (
+            len(list(self._prefilling))
+            + self._active_prefill
+            + len(list(self._decoding))
+            + handoffs
+        )
+        usage = max(0.0, min(1.0, 1.0 - free_blocks / pool.num_blocks))
+        return SchedulerLoad(
+            num_waiting=self._waiting.qsize(),
+            num_running=running,
+            kv_cache_usage=usage,
+            block_size=pool.block_size,
+            num_blocks=pool.num_blocks,
+        )
 
     def _engine_threads(self) -> list[threading.Thread]:
         return [t for t in (self._thread, self._decode_thread) if t is not None]
@@ -310,7 +340,11 @@ class PDScheduler:
         threads = self._engine_threads()
         if self._stop_event.is_set() or not self.is_running:
             raise EngineNotRunningError("scheduler not running; call start() before submit()")
-        prompt_token_ids = self._runner.tokenizer.encode(request.prompt)
+        prompt_token_ids = (
+            list(request.prompt_token_ids)
+            if request.prompt_token_ids is not None
+            else self._runner.tokenizer.encode(request.prompt)
+        )
         running = RunningRequest(
             request=request,
             prompt_token_ids=prompt_token_ids,
@@ -374,37 +408,42 @@ class PDScheduler:
         if not self._prefilling:
             return
         prefilling = self._prefilling
+        self._active_prefill = len(prefilling)
         self._prefilling = []
         requests = [r.request for r in prefilling]
         try:
-            handoffs = self._prefill_worker.prefill_batch(requests)
-        except OutOfMemoryError:
-            # A full KV pool is a resource limit, not an engine failure, so the batch
-            # ends as 'cancelled', as an OOM preemption does in `ContinuousScheduler`.
-            logger.warning("PDScheduler: KV pool full during prefill; cancelling the batch")
-            for r in prefilling:
-                self._emit_terminal(r, reason="cancelled")
-            return
-        except Exception:
-            logger.exception("PDScheduler: prefill_batch failed; failing the batch")
-            for r in prefilling:
-                self._emit_terminal(r, reason="cancelled", failed=True)
-            return
+            try:
+                handoffs = self._prefill_worker.prefill_batch(requests)
+            except OutOfMemoryError:
+                # A full KV pool is a resource limit, not an engine failure, so the batch
+                # ends as 'cancelled', as an OOM preemption does in `ContinuousScheduler`.
+                logger.warning("PDScheduler: KV pool full during prefill; cancelling the batch")
+                for r in prefilling:
+                    self._emit_terminal(r, reason="cancelled")
+                return
+            except Exception:
+                logger.exception("PDScheduler: prefill_batch failed; failing the batch")
+                for r in prefilling:
+                    self._emit_terminal(r, reason="cancelled", failed=True)
+                return
 
-        if self._session is None:
-            self._session = self._decode_worker.start_session()
+            if self._session is None:
+                self._session = self._decode_worker.start_session()
 
-        for r, handoff in zip(prefilling, handoffs, strict=True):
-            slot_id = self._session.add_handoff(handoff)
-            r.state = RequestState.DECODING
-            if r.request.sampling_params.stop:
-                r.stop_matcher = StopSequenceMatcher(r.request.sampling_params.stop)
-            self._decoding[slot_id] = r
-            self._handoffs[slot_id] = handoff
-            # First token comes from the handoff (not from a decode forward).
-            first_token = handoff.first_sampled_token_id
-            stopped = self._emit_token(r, first_token)
-            self._check_termination(slot_id, r, first_token, stopped=stopped)
+            for r, handoff in zip(prefilling, handoffs, strict=True):
+                slot_id = self._session.add_handoff(handoff)
+                r.state = RequestState.DECODING
+                if r.request.sampling_params.stop:
+                    r.stop_matcher = StopSequenceMatcher(r.request.sampling_params.stop)
+                self._decoding[slot_id] = r
+                self._handoffs[slot_id] = handoff
+                self._active_prefill = max(0, self._active_prefill - 1)
+                # First token comes from the handoff (not from a decode forward).
+                first_token = handoff.first_sampled_token_id
+                stopped = self._emit_token(r, first_token)
+                self._check_termination(slot_id, r, first_token, stopped=stopped)
+        finally:
+            self._active_prefill = 0
 
     def _run_decode_step(self) -> None:
         """One batched decode forward over the session; emit per-slot tokens.
@@ -471,44 +510,53 @@ class PDScheduler:
                     return
                 continue
             prefilling = self._prefilling
+            self._active_prefill = len(prefilling)
             self._prefilling = []
             requests = [r.request for r in prefilling]
             try:
-                handoffs = self._prefill_worker.prefill_batch(requests)
-            except OutOfMemoryError:
-                # A resource limit, not an engine failure (see `_run_prefill_batch`).
-                logger.warning(
-                    "PDScheduler (parallel): KV pool full during prefill; cancelling the batch"
-                )
-                for r in prefilling:
-                    self._emit_terminal(r, reason="cancelled")
-                continue
-            except Exception:
-                logger.exception("PDScheduler (parallel): prefill_batch failed; failing the batch")
-                for r in prefilling:
-                    self._emit_terminal(r, reason="cancelled", failed=True)
-                continue
-            for r, handoff in zip(prefilling, handoffs, strict=True):
-                if r.cancel_event.is_set():
-                    # Cancelled between admit and prefill completion; emit
-                    # terminal without enqueuing for decode.
-                    self._emit_terminal(r, reason="cancelled")
+                try:
+                    handoffs = self._prefill_worker.prefill_batch(requests)
+                except OutOfMemoryError:
+                    # A resource limit, not an engine failure (see `_run_prefill_batch`).
+                    logger.warning(
+                        "PDScheduler (parallel): KV pool full during prefill; cancelling the batch"
+                    )
+                    for r in prefilling:
+                        self._emit_terminal(r, reason="cancelled")
                     continue
-                # Block on put if the handoff queue is full: this is the
-                # backpressure mechanism that bounds total in-flight to
-                # roughly `2 * max_concurrent` worst case (in-prefill +
-                # in-decode). Poll the stop event so we can exit cleanly.
-                while not self._stop_event.is_set():
-                    try:
-                        self._handoff_queue.put((r, handoff), timeout=_IDLE_SLEEP_SECONDS)
-                        break
-                    except queue.Full:
+                except Exception:
+                    logger.exception(
+                        "PDScheduler (parallel): prefill_batch failed; failing the batch"
+                    )
+                    for r in prefilling:
+                        self._emit_terminal(r, reason="cancelled", failed=True)
+                    continue
+                for r, handoff in zip(prefilling, handoffs, strict=True):
+                    if r.cancel_event.is_set():
+                        # Cancelled between admit and prefill completion; emit
+                        # terminal without enqueuing for decode.
+                        self._emit_terminal(r, reason="cancelled")
+                        self._active_prefill = max(0, self._active_prefill - 1)
                         continue
-                else:
-                    # A stop began while the put blocked. `stop()` ends this request after
-                    # the joins, when it knows whether a thread crashed. The handoff
-                    # holds no pool blocks: `prefill_batch` frees its slots on return.
-                    self._prefilling.append(r)
+                    # Block on put if the handoff queue is full: this is the
+                    # backpressure mechanism that bounds total in-flight to
+                    # roughly `2 * max_concurrent` worst case (in-prefill +
+                    # in-decode). Poll the stop event so we can exit cleanly.
+                    while not self._stop_event.is_set():
+                        try:
+                            self._handoff_queue.put((r, handoff), timeout=_IDLE_SLEEP_SECONDS)
+                            self._active_prefill = max(0, self._active_prefill - 1)
+                            break
+                        except queue.Full:
+                            continue
+                    else:
+                        # A stop began while the put blocked. `stop()` ends this request after
+                        # the joins, when it knows whether a thread crashed. The handoff
+                        # holds no pool blocks: `prefill_batch` frees its slots on return.
+                        self._prefilling.append(r)
+                        self._active_prefill = max(0, self._active_prefill - 1)
+            finally:
+                self._active_prefill = 0
 
     def _decode_thread_loop(self) -> None:
         """Decode thread main loop (parallel mode).
