@@ -43,6 +43,9 @@ MINI_INFER_NUM_BLOCKS="${MINI_INFER_NUM_BLOCKS:-1024}"
 MINI_INFER_API_KEY="${MINI_INFER_API_KEY:-}"
 HF_TOKEN="${HF_TOKEN:-}"
 
+TARBALL=""
+ENVFILE=""
+
 if [[ -n "${ZONE:-}" ]]; then
   ZONES=("$ZONE")
 elif [[ "$ACCEL" == v6e-* ]]; then
@@ -64,6 +67,26 @@ if [[ "$SPOT" == "1" ]]; then
   SPOT_FLAG=(--spot)
 fi
 
+cleanup_tmp() {
+  rm -f -- "$TARBALL" "$ENVFILE"
+}
+
+write_systemd_env() {
+  local key="$1"
+  local val="$2"
+  case "$val" in
+    *$'\n'*|*$'\r'*)
+      echo "ERROR: ${key} must not contain newline characters." >&2
+      exit 1
+      ;;
+  esac
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  val="${val//\$/\\\$}"
+  val="${val//\`/\\\`}"
+  printf '%s="%s"\n' "$key" "$val"
+}
+
 require_zone() {
   if [[ -z "${ZONE:-}" ]]; then
     echo "ERROR: set ZONE=<zone> for ${CMD} (for example ZONE=europe-west4-a)." >&2
@@ -77,12 +100,13 @@ create_worker() {
     exit 1
   fi
 
-  local tarball="/tmp/${VM_NAME}-src.tar.gz"
-  local envfile="/tmp/${VM_NAME}-worker.env"
-  trap 'rm -f "$tarball" "$envfile"' RETURN
+  umask 077
+  TARBALL="$(mktemp "${TMPDIR:-/tmp}/mini-infer-src.XXXXXX")"
+  ENVFILE="$(mktemp "${TMPDIR:-/tmp}/mini-infer-worker-env.XXXXXX")"
+  trap cleanup_tmp EXIT INT TERM
 
-  echo "==> Packaging repository into ${tarball}..."
-  COPYFILE_DISABLE=1 tar -czf "$tarball" \
+  echo "==> Packaging repository into ${TARBALL}..."
+  COPYFILE_DISABLE=1 tar -czf "$TARBALL" \
     --exclude='.git' \
     --exclude='.venv' \
     --exclude='__pycache__' \
@@ -92,20 +116,19 @@ create_worker() {
     --exclude='tpu_traces' \
     -C "$(pwd)" .
 
-  umask 077
-  cat > "$envfile" <<EOF
-MINI_INFER_MODEL=${MINI_INFER_MODEL}
-MINI_INFER_SERVED_MODEL_NAME=${MINI_INFER_SERVED_MODEL_NAME}
-MINI_INFER_HOST=${MINI_INFER_HOST}
-MINI_INFER_PORT=${MINI_INFER_PORT}
-MINI_INFER_ATTENTION_BACKEND=${MINI_INFER_ATTENTION_BACKEND}
-MINI_INFER_TPU_COMPILE=${MINI_INFER_TPU_COMPILE}
-MINI_INFER_PREFIX_CACHE=${MINI_INFER_PREFIX_CACHE}
-MINI_INFER_NUM_BLOCKS=${MINI_INFER_NUM_BLOCKS}
-MINI_INFER_API_KEY=${MINI_INFER_API_KEY}
-HF_TOKEN=${HF_TOKEN}
-XLA_PERSISTENT_CACHE_PATH=/var/cache/mini-infer/xla
-EOF
+  {
+    write_systemd_env MINI_INFER_MODEL "$MINI_INFER_MODEL"
+    write_systemd_env MINI_INFER_SERVED_MODEL_NAME "$MINI_INFER_SERVED_MODEL_NAME"
+    write_systemd_env MINI_INFER_HOST "$MINI_INFER_HOST"
+    write_systemd_env MINI_INFER_PORT "$MINI_INFER_PORT"
+    write_systemd_env MINI_INFER_ATTENTION_BACKEND "$MINI_INFER_ATTENTION_BACKEND"
+    write_systemd_env MINI_INFER_TPU_COMPILE "$MINI_INFER_TPU_COMPILE"
+    write_systemd_env MINI_INFER_PREFIX_CACHE "$MINI_INFER_PREFIX_CACHE"
+    write_systemd_env MINI_INFER_NUM_BLOCKS "$MINI_INFER_NUM_BLOCKS"
+    write_systemd_env MINI_INFER_API_KEY "$MINI_INFER_API_KEY"
+    write_systemd_env HF_TOKEN "$HF_TOKEN"
+    write_systemd_env XLA_PERSISTENT_CACHE_PATH "/var/cache/mini-infer/xla"
+  } > "$ENVFILE"
 
   local active_zone=""
   for candidate_zone in "${ZONES[@]}"; do
@@ -129,10 +152,10 @@ EOF
   fi
 
   echo "==> Uploading source archive and worker environment to ${VM_NAME} (${ZONE})..."
-  gcloud compute tpus tpu-vm scp "$tarball" "${VM_NAME}:/tmp/mini-infer.tar.gz" \
+  gcloud compute tpus tpu-vm scp "$TARBALL" "${VM_NAME}:/tmp/mini-infer.tar.gz" \
     --project="$PROJECT" \
     --zone="$ZONE"
-  gcloud compute tpus tpu-vm scp "$envfile" "${VM_NAME}:/tmp/worker.env" \
+  gcloud compute tpus tpu-vm scp "$ENVFILE" "${VM_NAME}:/tmp/worker.env" \
     --project="$PROJECT" \
     --zone="$ZONE"
 
@@ -158,7 +181,7 @@ EOF
       export PATH=\"\$HOME/.local/bin:\$PATH\"
       uv venv --python 3.11 .venv
       source .venv/bin/activate
-      uv pip install "torch>=2.15,<2.16" torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+      uv pip install \"torch>=2.15,<2.16\" torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
       uv pip install jax transformers fastapi \"uvicorn[standard]\" pydantic safetensors huggingface_hub
       uv pip install --no-deps -e .
 

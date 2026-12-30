@@ -218,12 +218,24 @@ def test_pd_scheduler_load_stats() -> None:
     )
     scheduler._waiting.put(req)
     scheduler._prefilling.append(req)
+    scheduler._active_prefill = 2
     scheduler._decoding[0] = req
 
     assert scheduler.load_stats() == SchedulerLoad(
         num_waiting=1,
-        num_running=2,
+        num_running=4,
         kv_cache_usage=2 / 8,
         block_size=4,
         num_blocks=8,
     )
+
+
+def test_gcp_tpu_deploy_script_escapes_torch_pin_and_uses_mktemp() -> None:
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[3] / "scripts/deploy/gcp_tpu_serve.sh").read_text()
+    assert '\\"torch>=2.15,<2.16\\"' in script
+    assert ' "torch>=2.15,<2.16" ' not in script
+    assert "mktemp" in script
+    assert "trap cleanup_tmp EXIT" in script
+    assert "write_systemd_env" in script

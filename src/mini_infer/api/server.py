@@ -185,10 +185,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "the state cache, which publishes no KV-cache events"
             )
         generator = StateCacheGenerator.from_pretrained(model_name)
-        use_tpu_compile = tpu_compile and supports_tpu_compiled_state_decode(
+        if tpu_compile and not supports_tpu_compiled_state_decode(
             generator.model, generator.device
-        )
-        cuda_graph = not use_tpu_compile and supports_decode_cuda_graph(
+        ):
+            raise ValueError(
+                f"MINI_INFER_TPU_COMPILE=1 requires a TPU device and static state-cache decode; "
+                f"{model_name} on {generator.device} does not support it"
+            )
+        cuda_graph = not tpu_compile and supports_decode_cuda_graph(
             generator.model, generator.device
         )
         logger.info(
@@ -197,13 +201,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             model_name,
             _PREFIX_SHARING,
             cuda_graph,
-            use_tpu_compile,
+            tpu_compile,
         )
         scheduler = StateCacheContinuousScheduler(
             generator,
             prefix_cache=StatePrefixCache() if _PREFIX_SHARING else None,
             cuda_graph=cuda_graph,
-            tpu_compile=use_tpu_compile,
+            tpu_compile=tpu_compile,
         )
     else:
         env_num_blocks = os.environ.get("MINI_INFER_NUM_BLOCKS")

@@ -19,7 +19,7 @@ Keep mini-infer as a stateless inference worker and leave routing, budgets, and 
 
 1. Support `stream_options.include_usage` on streaming `/v1/completions` and `/v1/chat/completions`, emitting the final usage chunk before `[DONE]`. Wire `MINI_INFER_TPU_COMPILE=1` in `src/mini_infer/api/server.py` so TPU workers run compiled static decode buckets.
 2. Implement `load_stats()` on `StateCacheContinuousScheduler` and `PDScheduler`. All three server schedulers now report active requests, waiting requests, and cache use on `/metrics`.
-3. Add overload rejection (returning HTTP 429 with a `Retry-After` header before admission). Set its limits with `MINI_INFER_OVERLOAD_KV_USAGE` and `MINI_INFER_OVERLOAD_MAX_WAITING`. When `MINI_INFER_OVERLOAD_MODE=header`, the server rejects only requests that send `X-Mini-Infer-Reject-On-Overload: 1`. LiteLLM sends that header on burst routes (`order: 1` spilling to `order: 2`) and omits it on local-only routes for sensitive code, so private requests queue locally.
+3. Add overload rejection (returning HTTP 429 with a `Retry-After` header before admission). Set its limits with `MINI_INFER_OVERLOAD_KV_USAGE` and `MINI_INFER_OVERLOAD_MAX_WAITING`. When `MINI_INFER_OVERLOAD_MODE=header`, the server rejects only requests that send `X-Mini-Infer-Reject-On-Overload: 1`. LiteLLM sends that header on burst routes (`order: 1` spilling to `order: 2`). LiteLLM omits it on local-only routes for sensitive code, so private requests queue locally.
 4. Expose `mini_infer_overload_rejections_total` on `/metrics`. Document the LiteLLM configuration and the deployments on Modal and Google Cloud TPUs in `docs/litellm.md`.
 
 ## Alternatives Considered
@@ -39,4 +39,4 @@ The design has these costs and limits:
 
 - LiteLLM does not track KV-cache prefixes across multiple local nodes by default. A multi-node local pool can miss prefix caches under `least-busy` routing without a custom hook.
 - Modal cold starts take seconds to tens of seconds, and Google Cloud TPUs need warm uptime or a saved compilation cache. LiteLLM timeout and cooldown (a short pause before the router retries a worker) values must match the cloud backend.
-- Tool-call parsing for coding agents is handled in a separate follow-up decision.
+- ADR-070 adds tool-call parsing for coding agents in a follow-up change.
