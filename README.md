@@ -164,7 +164,7 @@ The `/v1/completions` endpoint supports a subset of the OpenAI Completions API. 
 * `MINI_INFER_PREFIX_CACHE=1`: reuse the KV blocks of an earlier prompt with the same start.
 * `MINI_INFER_KV_EVENTS_ENDPOINT`: publish KV-cache events for a KV-cache-aware router, such as the llm-d router.
 
-The server also has `/health`, `/metrics` (with vLLM's metric names) and `/v1/models`. [docs/llm-d.md](docs/llm-d.md) tells how to run mini-infer behind the llm-d router.
+The server also has `/health`, `/metrics` (with vLLM's metric names) and `/v1/models`. [docs/llm-d.md](docs/llm-d.md) tells how to run mini-infer behind the llm-d router. [docs/litellm.md](docs/litellm.md) tells how to run mini-infer behind LiteLLM Proxy with local-first and cloud-burst routing on Modal and Google Cloud TPUs.
 
 ```bash
 MINI_INFER_MODEL="Qwen/Qwen2.5-7B-Instruct" uv run python -m mini_infer.api.server

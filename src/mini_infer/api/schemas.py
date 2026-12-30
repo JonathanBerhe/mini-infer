@@ -76,6 +76,10 @@ class ResponseFormat(BaseModel):
         return self
 
 
+class StreamOptions(BaseModel):
+    include_usage: bool = False
+
+
 class CompletionRequest(BaseModel):
     model: str = Field(min_length=1, max_length=512)
     prompt: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
@@ -84,6 +88,7 @@ class CompletionRequest(BaseModel):
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     top_k: int = Field(default=0, ge=0)
     stream: bool = False
+    stream_options: StreamOptions | None = None
     stop: str | list[str] | None = None
     response_format: ResponseFormat | None = None
 
@@ -95,6 +100,10 @@ class CompletionRequest(BaseModel):
     @property
     def stop_sequences(self) -> tuple[str, ...]:
         return _normalize_stop(self.stop)
+
+    @property
+    def include_usage(self) -> bool:
+        return bool(self.stream_options is not None and self.stream_options.include_usage)
 
 
 class CompletionChoice(BaseModel):
@@ -124,6 +133,7 @@ class CompletionChunk(BaseModel):
     created: int
     model: str
     choices: list[CompletionChoice]
+    usage: CompletionUsage | None = None
 
 
 class ChatMessage(BaseModel):
@@ -140,6 +150,7 @@ class ChatCompletionRequest(BaseModel):
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     top_k: int = Field(default=0, ge=0)
     stream: bool = False
+    stream_options: StreamOptions | None = None
     stop: str | list[str] | None = None
     response_format: ResponseFormat | None = None
     enable_thinking: bool | None = None
@@ -165,6 +176,10 @@ class ChatCompletionRequest(BaseModel):
         if self.max_completion_tokens is not None:
             return self.max_completion_tokens
         return self.max_tokens
+
+    @property
+    def include_usage(self) -> bool:
+        return bool(self.stream_options is not None and self.stream_options.include_usage)
 
 
 class ChatCompletionMessage(BaseModel):
@@ -204,3 +219,4 @@ class ChatCompletionChunk(BaseModel):
     created: int
     model: str
     choices: list[ChatCompletionChunkChoice]
+    usage: CompletionUsage | None = None

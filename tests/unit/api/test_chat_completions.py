@@ -199,3 +199,75 @@ def test_response_format_returns_501_without_resolver() -> None:
     assert ok_text.status_code == 200
     assert no_json.status_code == 501
     assert no_json.json()["error"]["type"] == "not_implemented_error"
+
+
+def test_chat_stream_include_usage_emits_final_usage_chunk(chat_client: TestClient) -> None:
+    with chat_client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "micro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 3,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "response_format": {"type": "json_object"},
+        },
+    ) as response:
+        assert response.status_code == 200
+        chunks: list[dict[str, object]] = []
+        saw_done = False
+        for raw_line in response.iter_lines():
+            line = raw_line.strip()
+            if not line.startswith("data: "):
+                continue
+            payload = line[len("data: ") :]
+            if payload == "[DONE]":
+                saw_done = True
+                break
+            chunks.append(json.loads(payload))
+
+    assert saw_done
+    assert "usage" not in chunks[0]
+    assert chunks[-1]["choices"] == []
+    usage = chunks[-1]["usage"]
+    assert isinstance(usage, dict)
+    assert usage["prompt_tokens"] > 0
+    assert usage["completion_tokens"] == 3
+    assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+
+
+def test_completions_stream_include_usage_emits_final_usage_chunk(
+    chat_client: TestClient,
+) -> None:
+    with chat_client.stream(
+        "POST",
+        "/v1/completions",
+        json={
+            "model": "micro",
+            "prompt": "hi",
+            "max_tokens": 2,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
+    ) as response:
+        assert response.status_code == 200
+        chunks: list[dict[str, object]] = []
+        saw_done = False
+        for raw_line in response.iter_lines():
+            line = raw_line.strip()
+            if not line.startswith("data: "):
+                continue
+            payload = line[len("data: ") :]
+            if payload == "[DONE]":
+                saw_done = True
+                break
+            chunks.append(json.loads(payload))
+
+    assert saw_done
+    assert "usage" not in chunks[0]
+    assert chunks[-1]["choices"] == []
+    usage = chunks[-1]["usage"]
+    assert isinstance(usage, dict)
+    assert usage["prompt_tokens"] > 0
+    assert usage["completion_tokens"] == 2

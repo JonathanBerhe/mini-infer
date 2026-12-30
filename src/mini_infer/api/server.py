@@ -35,6 +35,7 @@ import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -45,6 +46,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from mini_infer.api.kv_events_publisher import ZmqKVEventPublisher
 from mini_infer.api.metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from mini_infer.api.metrics import render_metrics
+from mini_infer.api.overload import OVERLOAD_HEADER, OverloadPolicy
 from mini_infer.api.schemas import (
     ChatCompletionChoice,
     ChatCompletionChunk,
@@ -70,6 +72,7 @@ from mini_infer.engine.model_runner import (
 from mini_infer.engine.sampler import LogitsProcessor, SamplingParams
 from mini_infer.engine.state_cache_generator import StateCacheGenerator
 from mini_infer.engine.structured import make_response_format_resolver
+from mini_infer.engine.tpu_compiled_state_decode import supports_tpu_compiled_state_decode
 from mini_infer.exceptions import EngineNotRunningError, RequestFailedError
 from mini_infer.models import architecture_uses_state_cache
 from mini_infer.scheduler import (
@@ -78,6 +81,8 @@ from mini_infer.scheduler import (
     RequestHandle,
     StateCacheContinuousScheduler,
 )
+from mini_infer.scheduler.load import SchedulerLoad
+from mini_infer.scheduler.request_state import FinishReason
 from mini_infer.workers import PDScheduler
 
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -169,6 +174,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     served_model_name = os.environ.get("MINI_INFER_SERVED_MODEL_NAME", model_name)
     kv_events_endpoint = os.environ.get("MINI_INFER_KV_EVENTS_ENDPOINT") or None
     kv_events_topic = os.environ.get("MINI_INFER_KV_EVENTS_TOPIC", f"kv@{served_model_name}")
+    overload_policy = OverloadPolicy.from_env()
+    tpu_compile = _env_flag("MINI_INFER_TPU_COMPILE")
     publisher: ZmqKVEventPublisher | None = None
     scheduler: ContinuousScheduler | PDScheduler | StateCacheContinuousScheduler
     if architecture_uses_state_cache(model_name):
@@ -177,33 +184,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 f"MINI_INFER_KV_EVENTS_ENDPOINT needs a paged-KV model; {model_name} uses "
                 "the state cache, which publishes no KV-cache events"
             )
-        # StateCache models (DeepSeek-V4) don't use PagedKVCache; serve them via
-        # the StateCacheContinuousScheduler, which decodes a running batch of
-        # requests at their own positions through one ragged forward per step
-        # (dynamic admit / evict). PD / packed-varlen continuous batching don't
-        # apply to the per-request StateCache path.
         generator = StateCacheGenerator.from_pretrained(model_name)
-        # Replay the decode step from a CUDA graph where the model supports it:
-        # same tokens as the eager step, without its per-kernel launch cost.
-        cuda_graph = supports_decode_cuda_graph(generator.model, generator.device)
+        use_tpu_compile = tpu_compile and supports_tpu_compiled_state_decode(
+            generator.model, generator.device
+        )
+        cuda_graph = not use_tpu_compile and supports_decode_cuda_graph(
+            generator.model, generator.device
+        )
         logger.info(
-            "Backing /v1/completions with StateCacheContinuousScheduler for %s "
-            "(prefix_sharing=%s, cuda_graph=%s)",
+            "Backing HTTP API with StateCacheContinuousScheduler for %s "
+            "(prefix_sharing=%s, cuda_graph=%s, tpu_compile=%s)",
             model_name,
             _PREFIX_SHARING,
             cuda_graph,
+            use_tpu_compile,
         )
         scheduler = StateCacheContinuousScheduler(
             generator,
             prefix_cache=StatePrefixCache() if _PREFIX_SHARING else None,
             cuda_graph=cuda_graph,
+            tpu_compile=use_tpu_compile,
         )
     else:
-        # MINI_INFER_NUM_BLOCKS / MINI_INFER_BLOCK_SIZE let benchmarks size
-        # the KV pool to fit the offered load. The runner defaults
-        # (DEFAULT_NUM_BLOCKS=1024, DEFAULT_BLOCK_SIZE=16) hold ~16K token
-        # slots, which is fine for small-concurrency dev but OOMs under a
-        # rate sweep that puts dozens of long-prompt requests in flight.
         env_num_blocks = os.environ.get("MINI_INFER_NUM_BLOCKS")
         env_block_size = os.environ.get("MINI_INFER_BLOCK_SIZE")
         prefix_cache = _env_flag("MINI_INFER_PREFIX_CACHE") or kv_events_endpoint is not None
@@ -212,15 +214,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "MINI_INFER_PREFIX_CACHE and MINI_INFER_KV_EVENTS_ENDPOINT do not work with "
                 "MINI_INFER_USE_PD: the prefill and decode workers have no prefix cache"
             )
-        # MINI_INFER_ATTENTION_BACKEND picks the paged attention backend
-        # ("flash_attn", "flashinfer" or "torch"). Images without flash-attn,
-        # such as the CUDA 13 images, take "flashinfer" for the fast path.
         runner = ModelRunner.from_pretrained(
             model_name,
             num_blocks=int(env_num_blocks) if env_num_blocks else DEFAULT_NUM_BLOCKS,
             block_size=int(env_block_size) if env_block_size else DEFAULT_BLOCK_SIZE,
             attention_backend=os.environ.get("MINI_INFER_ATTENTION_BACKEND", "flash_attn"),
             prefix_cache=prefix_cache,
+            tpu_compile=tpu_compile,
         )
         if kv_events_endpoint is not None:
             block_prefix_cache = runner.block_pool.prefix_cache
@@ -239,6 +239,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     scheduler.start()
     app.state.scheduler = scheduler
     app.state.served_model_name = served_model_name
+    app.state.overload_policy = overload_policy
+    app.state.overload_rejections = 0
     # A scheduler without a tokenizer (such as a test double) serves no
     # `response_format` constraints.
     scheduler_tokenizer = getattr(scheduler, "tokenizer", None)
@@ -285,15 +287,15 @@ async def health(fastapi_req: FastAPIRequest) -> Response:
 
 @app.get("/metrics")
 async def metrics(fastapi_req: FastAPIRequest) -> Response:
-    """Prometheus gauges for routers and dashboards. See `mini_infer.api.metrics`.
-
-    The StateCache and prefill/decode schedulers report no load yet, so for them
-    the response holds no samples.
-    """
-    load_stats = getattr(fastapi_req.app.state.scheduler, "load_stats", None)
-    load = load_stats() if load_stats is not None else None
+    """Prometheus gauges and overload counter for routers and dashboards."""
+    load = _current_load(fastapi_req.app.state.scheduler)
+    rejections = int(getattr(fastapi_req.app.state, "overload_rejections", 0))
     return Response(
-        render_metrics(load, fastapi_req.app.state.served_model_name),
+        render_metrics(
+            load,
+            fastapi_req.app.state.served_model_name,
+            overload_rejections=rejections,
+        ),
         media_type=METRICS_CONTENT_TYPE,
     )
 
@@ -324,6 +326,10 @@ async def completions(
     fastapi_req: FastAPIRequest,
     _auth: None = Depends(_verify_auth),
 ) -> StreamingResponse | JSONResponse | CompletionResponse:
+    overload_response = _check_overload(fastapi_req)
+    if overload_response is not None:
+        return overload_response
+
     scheduler: ContinuousScheduler | PDScheduler | StateCacheContinuousScheduler = (
         fastapi_req.app.state.scheduler
     )
@@ -365,6 +371,7 @@ async def completions(
             error event, then `[DONE]`, as in vLLM and SGLang. The OpenAI client raises on it.
             """
             watcher = asyncio.create_task(_watch_disconnect(fastapi_req, handle))
+            final_reason: FinishReason | None = None
             try:
                 while True:
                     try:
@@ -385,9 +392,19 @@ async def completions(
                             CompletionChoice(text=step.text, finish_reason=step.finish_reason),
                         ],
                     )
-                    yield f"data: {chunk.model_dump_json()}\n\n"
+                    yield f"data: {_dump_sse_chunk(chunk)}\n\n"
                     if step.finish_reason is not None:
+                        final_reason = step.finish_reason
                         break
+                if req.include_usage and final_reason is not None:
+                    usage_chunk = CompletionChunk(
+                        id=completion_id,
+                        created=created,
+                        model=req.model,
+                        choices=[],
+                        usage=_usage_from_handle(handle, final_reason),
+                    )
+                    yield f"data: {_dump_sse_chunk(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
                 watcher.cancel()
@@ -434,6 +451,10 @@ async def chat_completions(
     _auth: None = Depends(_verify_auth),
 ) -> StreamingResponse | JSONResponse | ChatCompletionResponse:
     """Serve OpenAI-compatible chat completions through the model chat template."""
+    overload_response = _check_overload(fastapi_req)
+    if overload_response is not None:
+        return overload_response
+
     scheduler: ContinuousScheduler | PDScheduler | StateCacheContinuousScheduler = (
         fastapi_req.app.state.scheduler
     )
@@ -479,6 +500,7 @@ async def chat_completions(
         async def event_stream() -> AsyncIterator[str]:
             watcher = asyncio.create_task(_watch_disconnect(fastapi_req, handle))
             sent_role = False
+            final_reason: FinishReason | None = None
             try:
                 while True:
                     try:
@@ -503,7 +525,8 @@ async def chat_completions(
                                 )
                             ],
                         )
-                        yield f"data: {_dump_chat_chunk(chunk)}\n\n"
+                        yield f"data: {_dump_sse_chunk(chunk)}\n\n"
+                        final_reason = step.finish_reason
                         break
                     if not sent_role:
                         delta = ChatCompletionDelta(role="assistant", content=step.text)
@@ -518,7 +541,16 @@ async def chat_completions(
                         model=req.model,
                         choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=None)],
                     )
-                    yield f"data: {_dump_chat_chunk(chunk)}\n\n"
+                    yield f"data: {_dump_sse_chunk(chunk)}\n\n"
+                if req.include_usage and final_reason is not None:
+                    usage_chunk = ChatCompletionChunk(
+                        id=completion_id,
+                        created=created,
+                        model=req.model,
+                        choices=[],
+                        usage=_usage_from_handle(handle, final_reason),
+                    )
+                    yield f"data: {_dump_sse_chunk(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
             finally:
                 watcher.cancel()
@@ -575,6 +607,68 @@ _RESPONSE_FORMAT_UNSUPPORTED = {
         "message": "structured outputs require a configured response_format_resolver",
     }
 }
+_WORKER_OVERLOADED = {
+    "error": {
+        "type": "rate_limit_error",
+        "code": "worker_overloaded",
+        "message": "worker capacity reached; retry later",
+    }
+}
+
+
+def _current_load(scheduler: Any) -> SchedulerLoad | None:
+    load_stats = getattr(scheduler, "load_stats", None)
+    if load_stats is None:
+        return None
+    load: SchedulerLoad | None = load_stats()
+    return load
+
+
+def _resolve_overload_policy(fastapi_req: FastAPIRequest) -> OverloadPolicy:
+    policy: OverloadPolicy | None = getattr(fastapi_req.app.state, "overload_policy", None)
+    if policy is not None:
+        return policy
+    return OverloadPolicy.from_env()
+
+
+def _check_overload(fastapi_req: FastAPIRequest) -> JSONResponse | None:
+    """Return an HTTP 429 response when overload limits reject this request."""
+    policy = _resolve_overload_policy(fastapi_req)
+    if not policy.enabled:
+        return None
+    load = _current_load(fastapi_req.app.state.scheduler)
+    header_value = fastapi_req.headers.get(OVERLOAD_HEADER)
+    if not policy.should_reject(load, header_value):
+        return None
+    count = int(getattr(fastapi_req.app.state, "overload_rejections", 0))
+    fastapi_req.app.state.overload_rejections = count + 1
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(policy.retry_after_seconds)},
+        content=_WORKER_OVERLOADED,
+    )
+
+
+def _usage_from_handle(handle: RequestHandle, finish_reason: FinishReason) -> CompletionUsage:
+    result = handle.build_result("", finish_reason)
+    return CompletionUsage(
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=len(result.tokens),
+        total_tokens=result.prompt_tokens + len(result.tokens),
+    )
+
+
+def _dump_sse_chunk(chunk: CompletionChunk | ChatCompletionChunk) -> str:
+    """Serialize an SSE chunk, omitting unset `delta` fields and null `usage`."""
+    payload = chunk.model_dump()
+    if payload.get("usage") is None:
+        payload.pop("usage", None)
+    if isinstance(chunk, ChatCompletionChunk):
+        for choice in payload["choices"]:
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                choice["delta"] = {k: v for k, v in delta.items() if v is not None}
+    return json.dumps(payload)
 
 
 def _engine_unavailable_response() -> JSONResponse:
@@ -602,14 +696,6 @@ def _resolve_logits_processors(
         return tuple(resolver(response_format))
     except ValueError as exc:
         return _invalid_request_response(str(exc))
-
-
-def _dump_chat_chunk(chunk: ChatCompletionChunk) -> str:
-    """Serialize a chat stream chunk without null fields inside `delta`."""
-    payload = chunk.model_dump()
-    for choice in payload["choices"]:
-        choice["delta"] = {k: v for k, v in choice["delta"].items() if v is not None}
-    return json.dumps(payload)
 
 
 async def _watch_disconnect(fastapi_req: FastAPIRequest, handle: RequestHandle) -> None:

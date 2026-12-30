@@ -1,0 +1,59 @@
+# LiteLLM Proxy configuration for local mini-infer spilling to a GCP TPU worker.
+# See docs/litellm.md and docs/decisions/ADR-069-litellm-hybrid-burst-worker.md.
+#
+# Start LiteLLM Proxy with:
+#   litellm --config scripts/deploy/litellm_gcp_config.yaml --port 4000
+
+model_list:
+  # ---------------------------------------------------------------------------
+  # 1. Burst-capable team model: local worker first, spill to GCP TPU on 429.
+  # ---------------------------------------------------------------------------
+  - model_name: team-coder
+    litellm_params:
+      model: openai/qwen-coder
+      api_base: os.environ/LOCAL_MINI_INFER_URL
+      api_key: os.environ/LOCAL_MINI_INFER_API_KEY
+      order: 1
+      timeout: 30
+      extra_headers:
+        X-Mini-Infer-Reject-On-Overload: "1"
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+    model_info:
+      mode: chat
+
+  - model_name: team-coder
+    litellm_params:
+      model: openai/qwen-coder
+      api_base: os.environ/GCP_TPU_MINI_INFER_URL
+      api_key: os.environ/GCP_TPU_MINI_INFER_API_KEY
+      order: 2
+      timeout: 90
+      input_cost_per_token: 0.0000002
+      output_cost_per_token: 0.0000004
+    model_info:
+      mode: chat
+
+  # ---------------------------------------------------------------------------
+  # 2. Local-only privacy alias: never leaves local hardware.
+  # ---------------------------------------------------------------------------
+  - model_name: team-coder-local
+    litellm_params:
+      model: openai/qwen-coder
+      api_base: os.environ/LOCAL_MINI_INFER_URL
+      api_key: os.environ/LOCAL_MINI_INFER_API_KEY
+      order: 1
+      timeout: 60
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+    model_info:
+      mode: chat
+
+router_settings:
+  routing_strategy: least-busy
+  num_retries: 2
+  cooldown_time: 5
+  allowed_fails: 1
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

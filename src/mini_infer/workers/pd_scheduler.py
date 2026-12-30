@@ -45,6 +45,7 @@ from mini_infer.engine.model_runner import ModelRunner
 from mini_infer.engine.stop_sequences import StopSequenceMatcher
 from mini_infer.engine.tokenizer import Tokenizer
 from mini_infer.exceptions import EngineNotRunningError, OutOfMemoryError
+from mini_infer.scheduler.load import SchedulerLoad
 from mini_infer.scheduler.request_state import (
     GenerationResult,
     GenerationStep,
@@ -282,6 +283,27 @@ class PDScheduler:
         threads = self._engine_threads()
         return bool(threads) and all(t.is_alive() for t in threads)
 
+    def load_stats(self) -> SchedulerLoad:
+        """Return queue lengths and KV-cache use for `/metrics` and overload checks.
+
+        Safe to call from any thread without a lock. A value can be one step old.
+        """
+        pool = self._runner.block_pool
+        prefix_cache = pool.prefix_cache
+        free_blocks = pool.num_free_blocks
+        if prefix_cache is not None:
+            free_blocks += prefix_cache.num_evictable
+        handoffs = self._handoff_queue.qsize() if self._handoff_queue is not None else 0
+        running = len(list(self._prefilling)) + len(list(self._decoding)) + handoffs
+        usage = max(0.0, min(1.0, 1.0 - free_blocks / pool.num_blocks))
+        return SchedulerLoad(
+            num_waiting=self._waiting.qsize(),
+            num_running=running,
+            kv_cache_usage=usage,
+            block_size=pool.block_size,
+            num_blocks=pool.num_blocks,
+        )
+
     def _engine_threads(self) -> list[threading.Thread]:
         return [t for t in (self._thread, self._decode_thread) if t is not None]
 
@@ -310,7 +332,11 @@ class PDScheduler:
         threads = self._engine_threads()
         if self._stop_event.is_set() or not self.is_running:
             raise EngineNotRunningError("scheduler not running; call start() before submit()")
-        prompt_token_ids = self._runner.tokenizer.encode(request.prompt)
+        prompt_token_ids = (
+            list(request.prompt_token_ids)
+            if request.prompt_token_ids is not None
+            else self._runner.tokenizer.encode(request.prompt)
+        )
         running = RunningRequest(
             request=request,
             prompt_token_ids=prompt_token_ids,
