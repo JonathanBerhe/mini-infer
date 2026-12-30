@@ -110,13 +110,13 @@ Every mini-infer worker serves the same OpenAI-compatible HTTP surface across CU
 | `GET /metrics` | No | Exports queue gauges, KV-cache use, and `mini_infer_overload_rejections_total`. |
 | `GET /v1/models` | Yes | Lists `MINI_INFER_SERVED_MODEL_NAME`. |
 | `POST /v1/completions` | Yes | Text completions with SSE streaming, `stop` sequences, and `stream_options.include_usage`. |
-| `POST /v1/chat/completions` | Yes | Chat completions with model chat templates, SSE streaming, `stop`, and `stream_options.include_usage`. |
+| `POST /v1/chat/completions` | Yes | Chat completions with model chat templates, OpenAI `tools` and `tool_calls` (ADR-070), SSE streaming, `stop`, and `stream_options.include_usage`. |
 
 All three server schedulers (`ContinuousScheduler`, `StateCacheContinuousScheduler`, and `PDScheduler`) expose `load_stats()`. Scrape `/metrics` in Prometheus to compare local capacity against `mini_infer_overload_rejections_total`.
 
 ## Limits
 
-- Tool-call parsing into `choices[].delta.tool_calls` is not implemented yet.
+- Tool calling parses model tags after generation rather than masking tokens with a grammar. Set `MINI_INFER_TOOL_CALL_PARSER` (`auto`, `hermes`, `mistral`, or `json`) to pin one format.
 - LiteLLM `least-busy` routing does not track KV-cache prefixes across multiple local GPUs. Run one tensor-parallel local endpoint or add a custom LiteLLM routing hook if you need prefix stickiness across several local hosts.
 - Google Cloud TPU workers need a warm start or a saved XLA cache. Use them for scheduled overflow rather than sudden short spikes.
 

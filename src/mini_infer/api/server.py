@@ -29,6 +29,7 @@ KV-cache events in vLLM's ZMQ format. See docs/llm-d.md.
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -60,7 +61,16 @@ from mini_infer.api.schemas import (
     CompletionRequest,
     CompletionResponse,
     CompletionUsage,
+    FinishReasonLiteral,
     ResponseFormat,
+    ToolCallDelta,
+    ToolChoiceObject,
+)
+from mini_infer.api.tool_parser import (
+    StreamingToolCallParser,
+    ToolParserMode,
+    parse_tool_calls,
+    tool_parser_from_env,
 )
 from mini_infer.cache.state_prefix_cache import StatePrefixCache
 from mini_infer.engine.cuda_graph_decode import supports_decode_cuda_graph
@@ -175,6 +185,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     kv_events_endpoint = os.environ.get("MINI_INFER_KV_EVENTS_ENDPOINT") or None
     kv_events_topic = os.environ.get("MINI_INFER_KV_EVENTS_TOPIC", f"kv@{served_model_name}")
     overload_policy = OverloadPolicy.from_env()
+    tool_call_parser = tool_parser_from_env()
     tpu_compile = _env_flag("MINI_INFER_TPU_COMPILE")
     publisher: ZmqKVEventPublisher | None = None
     scheduler: ContinuousScheduler | PDScheduler | StateCacheContinuousScheduler
@@ -245,6 +256,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.served_model_name = served_model_name
     app.state.overload_policy = overload_policy
     app.state.overload_rejections = 0
+    app.state.tool_call_parser = tool_call_parser
     # A scheduler without a tokenizer (such as a test double) serves no
     # `response_format` constraints.
     scheduler_tokenizer = getattr(scheduler, "tokenizer", None)
@@ -470,13 +482,38 @@ async def chat_completions(
     encode_messages = getattr(tokenizer, "encode_messages", None)
     if encode_messages is None:
         return _invalid_request_response("model tokenizer does not support chat templates")
-    try:
-        prompt_ids = encode_messages(
-            [{"role": message.role, "content": message.content} for message in req.messages],
-            enable_thinking=req.enable_thinking,
+    active_tools = req.active_tools()
+    has_response_format = req.response_format is not None and req.response_format.type != "text"
+    if (
+        has_response_format
+        and active_tools
+        and (req.tool_choice == "required" or isinstance(req.tool_choice, ToolChoiceObject))
+    ):
+        return _invalid_request_response(
+            "response_format cannot be combined with forced tool_choice"
         )
-    except ValueError as exc:
-        return _invalid_request_response(str(exc))
+    use_tool_parser = bool(active_tools) and not has_response_format
+    allowed_tool_names = {t["function"]["name"] for t in active_tools}
+    tool_parser = _resolve_tool_parser(fastapi_req)
+    template_messages = [message.to_template_dict() for message in req.messages]
+    if active_tools and not _supports_kwarg(encode_messages, "tools"):
+        return _invalid_request_response("model tokenizer does not support tools")
+    try:
+        if active_tools:
+            prompt_ids = encode_messages(
+                template_messages,
+                tools=active_tools,
+                enable_thinking=req.enable_thinking,
+            )
+        else:
+            prompt_ids = encode_messages(
+                template_messages,
+                enable_thinking=req.enable_thinking,
+            )
+    except Exception as exc:
+        if isinstance(exc, ValueError) or _is_template_error(exc):
+            return _invalid_request_response(str(exc))
+        raise
 
     internal = Request(
         prompt="",
@@ -503,8 +540,50 @@ async def chat_completions(
 
         async def event_stream() -> AsyncIterator[str]:
             watcher = asyncio.create_task(_watch_disconnect(fastapi_req, handle))
+            tool_stream = (
+                StreamingToolCallParser(allowed_names=allowed_tool_names, parser=tool_parser)
+                if use_tool_parser
+                else None
+            )
             sent_role = False
             final_reason: FinishReason | None = None
+
+            def build_delta_events(
+                content_text: str,
+                tool_deltas: list[ToolCallDelta],
+                *,
+                force_role: bool = False,
+            ) -> list[str]:
+                nonlocal sent_role
+                events: list[str] = []
+                if content_text or (force_role and not sent_role and not tool_deltas):
+                    delta = ChatCompletionDelta(
+                        role=None if sent_role else "assistant",
+                        content=content_text,
+                    )
+                    sent_role = True
+                    chunk = ChatCompletionChunk(
+                        id=completion_id,
+                        created=created,
+                        model=req.model,
+                        choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=None)],
+                    )
+                    events.append(f"data: {_dump_sse_chunk(chunk)}\n\n")
+                for td in tool_deltas:
+                    delta = ChatCompletionDelta(
+                        role=None if sent_role else "assistant",
+                        tool_calls=[td],
+                    )
+                    sent_role = True
+                    chunk = ChatCompletionChunk(
+                        id=completion_id,
+                        created=created,
+                        model=req.model,
+                        choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=None)],
+                    )
+                    events.append(f"data: {_dump_sse_chunk(chunk)}\n\n")
+                return events
+
             try:
                 while True:
                     try:
@@ -518,34 +597,41 @@ async def chat_completions(
                         yield f"data: {json.dumps(_REQUEST_FAILED)}\n\n"
                         break
                     if step.finish_reason is not None:
+                        if tool_stream is not None:
+                            c_tail, t_tail = tool_stream.finish()
+                            for ev in build_delta_events(c_tail, t_tail):
+                                yield ev
+                        wire_reason: FinishReasonLiteral = (
+                            "tool_calls"
+                            if (
+                                tool_stream is not None
+                                and tool_stream.has_tool_calls
+                                and step.finish_reason != "cancelled"
+                            )
+                            else step.finish_reason
+                        )
                         delta = ChatCompletionDelta(role="assistant" if not sent_role else None)
                         chunk = ChatCompletionChunk(
                             id=completion_id,
                             created=created,
                             model=req.model,
                             choices=[
-                                ChatCompletionChunkChoice(
-                                    delta=delta, finish_reason=step.finish_reason
-                                )
+                                ChatCompletionChunkChoice(delta=delta, finish_reason=wire_reason)
                             ],
                         )
                         yield f"data: {_dump_sse_chunk(chunk)}\n\n"
                         final_reason = step.finish_reason
                         break
-                    if not sent_role:
-                        delta = ChatCompletionDelta(role="assistant", content=step.text)
-                        sent_role = True
+                    if tool_stream is not None:
+                        content_out, tool_deltas = tool_stream.push(step.text)
+                        for ev in build_delta_events(content_out, tool_deltas):
+                            yield ev
+                    elif not sent_role:
+                        for ev in build_delta_events(step.text, [], force_role=True):
+                            yield ev
                     elif step.text:
-                        delta = ChatCompletionDelta(content=step.text)
-                    else:
-                        continue
-                    chunk = ChatCompletionChunk(
-                        id=completion_id,
-                        created=created,
-                        model=req.model,
-                        choices=[ChatCompletionChunkChoice(delta=delta, finish_reason=None)],
-                    )
-                    yield f"data: {_dump_sse_chunk(chunk)}\n\n"
+                        for ev in build_delta_events(step.text, []):
+                            yield ev
                 if req.include_usage and final_reason is not None:
                     usage_chunk = ChatCompletionChunk(
                         id=completion_id,
@@ -578,22 +664,29 @@ async def chat_completions(
     finally:
         handle.cancel()
     result = handle.build_result("".join(text_parts), step.finish_reason)
-    return ChatCompletionResponse(
+    response_finish: FinishReasonLiteral = result.finish_reason
+    if use_tool_parser:
+        parsed = parse_tool_calls(result.text, allowed_names=allowed_tool_names, parser=tool_parser)
+        if parsed.tool_calls:
+            message = ChatCompletionMessage(content=parsed.content, tool_calls=parsed.tool_calls)
+            if result.finish_reason != "cancelled":
+                response_finish = "tool_calls"
+        else:
+            message = ChatCompletionMessage(content=result.text)
+    else:
+        message = ChatCompletionMessage(content=result.text)
+    response_obj = ChatCompletionResponse(
         id=completion_id,
         created=created,
         model=req.model,
-        choices=[
-            ChatCompletionChoice(
-                message=ChatCompletionMessage(content=result.text),
-                finish_reason=result.finish_reason,
-            )
-        ],
+        choices=[ChatCompletionChoice(message=message, finish_reason=response_finish)],
         usage=CompletionUsage(
             prompt_tokens=result.prompt_tokens,
             completion_tokens=len(result.tokens),
             total_tokens=result.prompt_tokens + len(result.tokens),
         ),
     )
+    return JSONResponse(content=_dump_chat_response(response_obj))
 
 
 # Fixed messages, because a response must not carry internal state. A 503 means the
@@ -662,6 +755,37 @@ def _usage_from_handle(handle: RequestHandle, finish_reason: FinishReason) -> Co
     )
 
 
+def _resolve_tool_parser(fastapi_req: FastAPIRequest) -> ToolParserMode:
+    parser: ToolParserMode | None = getattr(fastapi_req.app.state, "tool_call_parser", None)
+    if parser is not None:
+        return parser
+    return tool_parser_from_env()
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """Return True when `fn` accepts keyword argument `name` or `**kwargs`."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in params
+    )
+
+
+def _is_template_error(exc: Exception) -> bool:
+    """Return True for `jinja2.exceptions.TemplateError` without requiring jinja2."""
+    return any(
+        cls.__name__ == "TemplateError" and cls.__module__.startswith("jinja2")
+        for cls in type(exc).__mro__
+    )
+
+
 def _dump_sse_chunk(chunk: CompletionChunk | ChatCompletionChunk) -> str:
     """Serialize an SSE chunk, omitting unset `delta` fields and null `usage`."""
     payload = chunk.model_dump()
@@ -671,8 +795,28 @@ def _dump_sse_chunk(chunk: CompletionChunk | ChatCompletionChunk) -> str:
         for choice in payload["choices"]:
             delta = choice.get("delta")
             if isinstance(delta, dict):
-                choice["delta"] = {k: v for k, v in delta.items() if v is not None}
+                cleaned = {k: v for k, v in delta.items() if v is not None}
+                if "tool_calls" in cleaned:
+                    cleaned_calls = []
+                    for tc in cleaned["tool_calls"]:
+                        tc_clean = {k: v for k, v in tc.items() if v is not None}
+                        fn = tc_clean.get("function")
+                        if isinstance(fn, dict):
+                            tc_clean["function"] = {k: v for k, v in fn.items() if v is not None}
+                        cleaned_calls.append(tc_clean)
+                    cleaned["tool_calls"] = cleaned_calls
+                choice["delta"] = cleaned
     return json.dumps(payload)
+
+
+def _dump_chat_response(resp: ChatCompletionResponse) -> dict[str, Any]:
+    """Serialize a `ChatCompletionResponse`, omitting `tool_calls` when absent."""
+    payload = resp.model_dump()
+    for choice in payload["choices"]:
+        msg = choice.get("message")
+        if isinstance(msg, dict) and msg.get("tool_calls") is None:
+            msg.pop("tool_calls", None)
+    return payload
 
 
 def _engine_unavailable_response() -> JSONResponse:
