@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import re
 from collections.abc import Collection
 from typing import Any, Literal
 from uuid import uuid4
@@ -27,9 +26,7 @@ _VALID_MODES: frozenset[str] = frozenset({"auto", "hermes", "mistral", "json"})
 
 _HERMES_OPEN = "<tool_call>"
 _HERMES_CLOSE = "</tool_call>"
-_HERMES_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _MISTRAL_OPEN = "[TOOL_CALLS]"
-_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
 
 def tool_parser_from_env() -> ToolParserMode:
@@ -82,12 +79,19 @@ def _normalize_call_obj(obj: Any, allowed_names: Collection[str]) -> ToolCall | 
     )
 
 
+def _strip_code_fence(text: str) -> str:
+    """Strip one outer Markdown code fence (` ``` ` or ` ```json `) in linear time."""
+    if text.startswith("```") and text.endswith("```") and len(text) >= 6:
+        inner = text[3:-3]
+        if inner.startswith("json"):
+            inner = inner[4:]
+        return inner.strip()
+    return text
+
+
 def _decode_json_calls(raw: str, allowed_names: Collection[str]) -> list[ToolCall]:
     """Decode one JSON object or list of objects into `ToolCall` items."""
-    text = raw.strip()
-    fence = _FENCE_RE.match(text)
-    if fence is not None:
-        text = fence.group(1).strip()
+    text = _strip_code_fence(raw.strip())
     try:
         decoded = json.loads(text)
     except json.JSONDecodeError:
@@ -103,24 +107,29 @@ def _decode_json_calls(raw: str, allowed_names: Collection[str]) -> list[ToolCal
 
 
 def _parse_hermes(text: str, allowed_names: Collection[str]) -> ParsedToolCalls | None:
-    matches = list(_HERMES_RE.finditer(text))
-    if not matches:
-        return None
+    """Extract `<tool_call>...</tool_call>` blocks in linear time."""
     calls: list[ToolCall] = []
     kept_parts: list[str] = []
     cursor = 0
-    for match in matches:
-        kept_parts.append(text[cursor : match.start()])
-        block_calls = _decode_json_calls(match.group(1), allowed_names)
+    while True:
+        open_idx = text.find(_HERMES_OPEN, cursor)
+        if open_idx == -1:
+            break
+        close_idx = text.find(_HERMES_CLOSE, open_idx + len(_HERMES_OPEN))
+        if close_idx == -1:
+            break
+        kept_parts.append(text[cursor:open_idx])
+        inner = text[open_idx + len(_HERMES_OPEN) : close_idx]
+        block_calls = _decode_json_calls(inner, allowed_names)
         if block_calls:
             calls.extend(block_calls)
         else:
             # Keep malformed blocks in content so no model output is lost.
-            kept_parts.append(match.group(0))
-        cursor = match.end()
-    kept_parts.append(text[cursor:])
+            kept_parts.append(text[open_idx : close_idx + len(_HERMES_CLOSE)])
+        cursor = close_idx + len(_HERMES_CLOSE)
     if not calls:
         return None
+    kept_parts.append(text[cursor:])
     prose = "".join(kept_parts).strip()
     return ParsedToolCalls(content=prose or None, tool_calls=calls)
 
@@ -185,8 +194,9 @@ class StreamingToolCallParser:
     """Incremental parser that emits prose deltas and completed `ToolCallDelta` items.
 
     Normal prose streams as soon as tokens arrive, holding only a short tail
-    that could start `<tool_call>` or `[TOOL_CALLS]`. Each Hermes tool block
-    emits its `ToolCallDelta` as soon as `</tool_call>` arrives.
+    that can start `<tool_call>` or `[TOOL_CALLS]`. Whitespace before the first
+    tool call or between parallel tool calls is held so it is dropped when a
+    tool call follows and preserved if prose follows.
     """
 
     def __init__(
@@ -208,6 +218,8 @@ class StreamingToolCallParser:
         self._open_tags = tuple(tags)
 
         self._buffer = ""
+        self._pending_ws = ""
+        self._emitted_prose = False
         self._mode: Literal["start", "prose", "hermes", "mistral", "json"] = (
             "start" if self._use_json else "prose"
         )
@@ -234,6 +246,19 @@ class StreamingToolCallParser:
             self._next_index += 1
         return deltas
 
+    def _emit_prose(self, chunk: str, content_parts: list[str]) -> None:
+        """Emit prose, holding whitespace-only chunks before or after tool calls."""
+        if not chunk:
+            return
+        if not chunk.strip() and (self._next_index > 0 or not self._emitted_prose):
+            self._pending_ws += chunk
+            return
+        if self._pending_ws:
+            content_parts.append(self._pending_ws)
+            self._pending_ws = ""
+        content_parts.append(chunk)
+        self._emitted_prose = True
+
     def push(self, text: str) -> tuple[str, list[ToolCallDelta]]:
         """Feed one streamed text chunk and return `(content_delta, tool_deltas)`."""
         if not text:
@@ -249,10 +274,6 @@ class StreamingToolCallParser:
                     break
                 if stripped[0] in {"{", "[", "`"}:
                     if self._use_mistral and stripped.startswith(_MISTRAL_OPEN):
-                        idx = self._buffer.find(_MISTRAL_OPEN)
-                        if idx > 0:
-                            content_parts.append(self._buffer[:idx])
-                        self._buffer = self._buffer[idx:]
                         self._mode = "mistral"
                         break
                     self._mode = "json"
@@ -268,20 +289,18 @@ class StreamingToolCallParser:
                         earliest_idx = idx
                         earliest_tag = tag
                 if earliest_idx is not None and earliest_tag is not None:
-                    prefix = self._buffer[:earliest_idx]
-                    if prefix and not (self._next_index > 0 and not prefix.strip()):
-                        content_parts.append(prefix)
+                    self._emit_prose(self._buffer[:earliest_idx], content_parts)
                     self._buffer = self._buffer[earliest_idx:]
                     self._mode = "hermes" if earliest_tag == _HERMES_OPEN else "mistral"
                     continue
                 hold = _longest_tag_prefix(self._buffer, self._open_tags)
                 if hold == 0:
                     if self._buffer:
-                        content_parts.append(self._buffer)
+                        self._emit_prose(self._buffer, content_parts)
                         self._buffer = ""
                 elif len(self._buffer) > hold:
                     cut = len(self._buffer) - hold
-                    content_parts.append(self._buffer[:cut])
+                    self._emit_prose(self._buffer[:cut], content_parts)
                     self._buffer = self._buffer[cut:]
                 break
 
@@ -294,40 +313,42 @@ class StreamingToolCallParser:
                 self._buffer = self._buffer[close_idx + len(_HERMES_CLOSE) :]
                 calls = _decode_json_calls(inner, self._allowed_names)
                 if calls:
+                    self._pending_ws = ""
                     tool_deltas.extend(self._to_deltas(calls))
                 else:
-                    content_parts.append(raw_block)
+                    self._emit_prose(raw_block, content_parts)
                 self._mode = "prose"
                 continue
 
-            # `mistral` and `json` wait until `finish()` so the full JSON payload parses cleanly.
+            # `mistral` and `json` wait until `finish()` so the full payload parses cleanly.
             break
 
         return "".join(content_parts), tool_deltas
 
     def finish(self) -> tuple[str, list[ToolCallDelta]]:
         """Flush buffered state at stream end and return final `(content_delta, tool_deltas)`."""
-        if not self._buffer:
-            return "", []
         remaining = self._buffer
         self._buffer = ""
+        pending_ws = self._pending_ws
+        self._pending_ws = ""
 
-        if self._mode == "mistral":
-            parsed = _parse_mistral(remaining, self._allowed_names)
-            if parsed is not None:
-                return parsed.content or "", self._to_deltas(parsed.tool_calls)
-            return remaining, []
+        if not remaining:
+            if self._next_index > 0:
+                return "", []
+            return pending_ws, []
 
-        if self._mode == "json":
-            # In case a raw JSON prefix turned out to contain a Mistral or Hermes tag.
+        if self._mode in {"mistral", "json"}:
             parsed_any = parse_tool_calls(
                 remaining, allowed_names=self._allowed_names, parser=self._parser
             )
             if parsed_any.tool_calls:
-                return parsed_any.content or "", self._to_deltas(parsed_any.tool_calls)
-            return remaining, []
+                content = parsed_any.content or ""
+                if content and self._emitted_prose and pending_ws:
+                    content = pending_ws + content
+                return content, self._to_deltas(parsed_any.tool_calls)
+            return pending_ws + remaining, []
 
         # Drop whitespace-only separator between finished tool calls and stream end.
-        if self._next_index > 0 and not remaining.strip():
+        if self._next_index > 0 and not (pending_ws + remaining).strip():
             return "", []
-        return remaining, []
+        return pending_ws + remaining, []

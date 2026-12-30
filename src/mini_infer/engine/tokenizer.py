@@ -4,6 +4,11 @@ from typing import Any
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 try:
+    from jinja2 import TemplateError as _JinjaTemplateError
+except ImportError:
+    _JinjaTemplateError = None  # type: ignore[assignment,misc]
+
+try:
     from tokenizers.decoders import DecodeStream  # type: ignore[import-untyped]
 except ImportError:  # a tokenizers release before 0.21 has no streaming decoder
     DecodeStream = None
@@ -129,12 +134,17 @@ class Tokenizer:
             kwargs["tools"] = [dict(tool) for tool in tools]
         if enable_thinking is not None:
             kwargs["enable_thinking"] = enable_thinking
-        out = self._tokenizer.apply_chat_template(
-            [dict(message) for message in messages],
-            tokenize=True,
-            add_generation_prompt=True,
-            **kwargs,
-        )
+        try:
+            out = self._tokenizer.apply_chat_template(
+                [dict(message) for message in messages],
+                tokenize=True,
+                add_generation_prompt=True,
+                **kwargs,
+            )
+        except Exception as exc:
+            if _JinjaTemplateError is not None and isinstance(exc, _JinjaTemplateError):
+                raise ValueError(f"chat template error: {exc}") from exc
+            raise
         # transformers 5.x returns a BatchEncoding here, not the flat id list
         # older versions returned; iterating the mapping yields its KEYS, so
         # unwrap explicitly rather than trusting the return shape.

@@ -29,6 +29,7 @@ KV-cache events in vLLM's ZMQ format. See docs/llm-d.md.
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -63,6 +64,7 @@ from mini_infer.api.schemas import (
     FinishReasonLiteral,
     ResponseFormat,
     ToolCallDelta,
+    ToolChoiceObject,
 )
 from mini_infer.api.tool_parser import (
     StreamingToolCallParser,
@@ -481,9 +483,21 @@ async def chat_completions(
     if encode_messages is None:
         return _invalid_request_response("model tokenizer does not support chat templates")
     active_tools = req.active_tools()
+    has_response_format = req.response_format is not None and req.response_format.type != "text"
+    if (
+        has_response_format
+        and active_tools
+        and (req.tool_choice == "required" or isinstance(req.tool_choice, ToolChoiceObject))
+    ):
+        return _invalid_request_response(
+            "response_format cannot be combined with forced tool_choice"
+        )
+    use_tool_parser = bool(active_tools) and not has_response_format
     allowed_tool_names = {t["function"]["name"] for t in active_tools}
     tool_parser = _resolve_tool_parser(fastapi_req)
     template_messages = [message.to_template_dict() for message in req.messages]
+    if active_tools and not _supports_kwarg(encode_messages, "tools"):
+        return _invalid_request_response("model tokenizer does not support tools")
     try:
         if active_tools:
             prompt_ids = encode_messages(
@@ -496,8 +510,10 @@ async def chat_completions(
                 template_messages,
                 enable_thinking=req.enable_thinking,
             )
-    except ValueError as exc:
-        return _invalid_request_response(str(exc))
+    except Exception as exc:
+        if isinstance(exc, ValueError) or _is_template_error(exc):
+            return _invalid_request_response(str(exc))
+        raise
 
     internal = Request(
         prompt="",
@@ -526,7 +542,7 @@ async def chat_completions(
             watcher = asyncio.create_task(_watch_disconnect(fastapi_req, handle))
             tool_stream = (
                 StreamingToolCallParser(allowed_names=allowed_tool_names, parser=tool_parser)
-                if active_tools
+                if use_tool_parser
                 else None
             )
             sent_role = False
@@ -649,7 +665,7 @@ async def chat_completions(
         handle.cancel()
     result = handle.build_result("".join(text_parts), step.finish_reason)
     response_finish: FinishReasonLiteral = result.finish_reason
-    if active_tools:
+    if use_tool_parser:
         parsed = parse_tool_calls(result.text, allowed_names=allowed_tool_names, parser=tool_parser)
         if parsed.tool_calls:
             message = ChatCompletionMessage(content=parsed.content, tool_calls=parsed.tool_calls)
@@ -744,6 +760,30 @@ def _resolve_tool_parser(fastapi_req: FastAPIRequest) -> ToolParserMode:
     if parser is not None:
         return parser
     return tool_parser_from_env()
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """Return True when `fn` accepts keyword argument `name` or `**kwargs`."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in params
+    )
+
+
+def _is_template_error(exc: Exception) -> bool:
+    """Return True for `jinja2.exceptions.TemplateError` without requiring jinja2."""
+    return any(
+        cls.__name__ == "TemplateError" and cls.__module__.startswith("jinja2")
+        for cls in type(exc).__mro__
+    )
 
 
 def _dump_sse_chunk(chunk: CompletionChunk | ChatCompletionChunk) -> str:

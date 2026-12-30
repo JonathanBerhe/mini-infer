@@ -422,3 +422,221 @@ def test_chat_completions_multi_turn_tool_history_round_trip(restore_app_state: 
     sent_messages = tok.calls[0][0]
     assert sent_messages[1]["tool_calls"][0]["function"]["arguments"] == {"city": "Paris"}
     assert sent_messages[2]["tool_call_id"] == "call_abc"
+
+
+def test_tool_parser_linear_time_on_unclosed_tags_and_fences() -> None:
+    import time
+
+    t0 = time.perf_counter()
+    unclosed_hermes = "<tool_call>" + (" " * 20_000) + "x"
+    parsed_h = parse_tool_calls(unclosed_hermes, allowed_names={"get_weather"})
+    assert parsed_h.tool_calls == []
+    assert parsed_h.content == unclosed_hermes
+
+    unclosed_fence = "```" + (" " * 20_000) + "x"
+    parsed_f = parse_tool_calls(unclosed_fence, allowed_names={"get_weather"})
+    assert parsed_f.tool_calls == []
+    assert parsed_f.content == unclosed_fence
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_schema_bounds_prevent_prompt_char_and_list_bypasses() -> None:
+    from mini_infer.api.schemas import (
+        MAX_MESSAGES,
+        MAX_PROMPT_CHARS,
+        MAX_TOOL_CALLS_PER_MESSAGE,
+    )
+
+    # Non-text content parts cannot smuggle oversized strings past MAX_PROMPT_CHARS.
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model="qwen",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "text": "A" * (MAX_PROMPT_CHARS + 1)}],
+                }
+            ],  # type: ignore[list-item]
+        )
+
+    # Message count is bounded.
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model="qwen",
+            messages=[{"role": "user", "content": "x"}] * (MAX_MESSAGES + 1),  # type: ignore[list-item]
+        )
+
+    # Tool calls per message are bounded.
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest(
+            model="qwen",
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"call_{i}",
+                            "type": "function",
+                            "function": {"name": "f", "arguments": "{}"},
+                        }
+                        for i in range(MAX_TOOL_CALLS_PER_MESSAGE + 1)
+                    ],
+                }
+            ],  # type: ignore[list-item]
+        )
+
+    # Uncounted metadata (name + tool_call_id) is included in MAX_PROMPT_CHARS.
+    big_msg = {"role": "tool", "name": "n" * 128, "tool_call_id": "t" * 128, "content": "c" * 100}
+    count = (MAX_PROMPT_CHARS // 356) + 2
+    if count <= MAX_MESSAGES:
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest(
+                model="qwen",
+                messages=[big_msg] * count,  # type: ignore[list-item]
+            )
+
+
+def test_streaming_parser_drops_inter_tool_and_leading_whitespace() -> None:
+    # Token-by-token parallel Hermes calls with separate newline tokens.
+    p = StreamingToolCallParser(allowed_names={"get_weather", "get_time"})
+    pieces = [
+        "  ",
+        '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>',
+        "\n",
+        '<tool_call>{"name": "get_time", "arguments": {"tz": "UTC"}}</tool_call>',
+        "\n",
+    ]
+    text_out: list[str] = []
+    calls_out = []
+    for piece in pieces:
+        c, t = p.push(piece)
+        if c:
+            text_out.append(c)
+        calls_out.extend(t)
+    c_end, t_end = p.finish()
+    if c_end:
+        text_out.append(c_end)
+    calls_out.extend(t_end)
+    assert "".join(text_out) == ""
+    assert [c.function.name for c in calls_out] == ["get_weather", "get_time"]
+
+    # Leading whitespace before Mistral [TOOL_CALLS] is not leaked.
+    p_m = StreamingToolCallParser(allowed_names={"get_weather"})
+    c1, t1 = p_m.push('  [TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Rome"}}]')
+    c2, t2 = p_m.finish()
+    assert c1 + c2 == ""
+    assert len(t1) + len(t2) == 1
+
+    # Leading whitespace before normal prose is preserved.
+    p_prose = StreamingToolCallParser(allowed_names={"get_weather"})
+    c1, _ = p_prose.push("  ")
+    c2, _ = p_prose.push("hello")
+    c3, _ = p_prose.finish()
+    assert c1 + c2 + c3 == "  hello"
+
+
+def test_streaming_parser_mistral_prefix_falls_back_to_hermes_in_auto_mode() -> None:
+    p = StreamingToolCallParser(allowed_names={"get_weather"}, parser="auto")
+    text = (
+        "Use [TOOL_CALLS] carefully:\n"
+        '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>'
+    )
+    c1, t1 = p.push(text)
+    c2, t2 = p.finish()
+    all_calls = [*t1, *t2]
+    assert len(all_calls) == 1
+    assert all_calls[0].function.name == "get_weather"
+    assert (c1 + c2).strip() == "Use [TOOL_CALLS] carefully:"
+
+
+def test_response_format_disables_tool_hijacking_and_rejects_forced_tool_choice(
+    restore_app_state: None,
+) -> None:
+    tok = _RecordingToolTokenizer()
+    json_reply = '{"name": "get_weather", "parameters": {"city": "Paris"}}'
+    scheduler = _ScriptedScheduler(
+        [
+            GenerationStep(text=json_reply, num_tokens=5),
+            GenerationStep(text="", finish_reason="stop"),
+        ],
+        tokenizer=tok,
+    )
+    client = _mount(scheduler)
+    app.state.response_format_resolver = lambda _fmt: ()
+
+    # With tool_choice="auto" and json_object response_format, output stays in content.
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen-coder",
+            "messages": [{"role": "user", "content": "emit json"}],
+            "tools": [WEATHER_TOOL],
+            "response_format": {"type": "json_object"},
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert "tool_calls" not in body["choices"][0]["message"]
+    assert body["choices"][0]["message"]["content"] == json_reply
+
+    # With forced tool_choice + response_format, return HTTP 400.
+    bad = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen-coder",
+            "messages": [{"role": "user", "content": "emit json"}],
+            "tools": [WEATHER_TOOL],
+            "tool_choice": "required",
+            "response_format": {"type": "json_object"},
+        },
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_unsupported_tools_tokenizer_and_template_error_return_400(
+    restore_app_state: None,
+) -> None:
+    class _NoToolsTokenizer:
+        def encode_messages(
+            self, messages: list[dict[str, Any]], *, enable_thinking: bool | None = None
+        ) -> list[int]:
+            return [1, 2]
+
+    scheduler = _ScriptedScheduler([], tokenizer=_NoToolsTokenizer())
+    client = _mount(scheduler)
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen-coder",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [WEATHER_TOOL],
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["type"] == "invalid_request_error"
+
+    from jinja2 import TemplateError
+
+    class _RaisingHFTokenizer:
+        chat_template = "dummy"
+
+        def apply_chat_template(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise TemplateError("roles must alternate")
+
+    real_tok = Tokenizer(_RaisingHFTokenizer())  # type: ignore[arg-type]
+    scheduler2 = _ScriptedScheduler([], tokenizer=real_tok)
+    client2 = _mount(scheduler2)
+    resp2 = client2.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen-coder",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [WEATHER_TOOL],
+        },
+    )
+    assert resp2.status_code == 400
+    assert resp2.json()["error"]["type"] == "invalid_request_error"
+    assert "roles must alternate" in resp2.json()["error"]["message"]

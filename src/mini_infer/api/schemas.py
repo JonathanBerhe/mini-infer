@@ -7,7 +7,7 @@ oversized payloads. Callers can raise the text limits at process start with
 
 import json
 import os
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -16,6 +16,9 @@ MAX_OUTPUT_TOKENS: int = int(os.environ.get("MINI_INFER_MAX_OUTPUT_TOKENS", "409
 MAX_STOP_SEQUENCES: int = 16
 MAX_STOP_CHARS: int = 256
 MAX_TOOLS: int = 64
+MAX_MESSAGES: int = 512
+MAX_CONTENT_PARTS: int = 64
+MAX_TOOL_CALLS_PER_MESSAGE: int = 64
 
 FinishReasonLiteral = Literal["stop", "length", "cancelled", "tool_calls"]
 ChatRoleLiteral = Literal["system", "user", "assistant", "developer", "tool"]
@@ -163,7 +166,7 @@ class ToolChoiceObject(BaseModel):
 
 class ToolCallFunction(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    arguments: str
+    arguments: str = Field(max_length=MAX_PROMPT_CHARS)
 
 
 class ToolCall(BaseModel):
@@ -186,15 +189,19 @@ class ToolCallDelta(BaseModel):
 
 class ChatContentPart(BaseModel):
     type: str = Field(min_length=1, max_length=64)
-    text: str = ""
+    text: str = Field(default="", max_length=MAX_PROMPT_CHARS)
 
 
 class ChatMessage(BaseModel):
     role: ChatRoleLiteral
-    content: str | list[ChatContentPart] | None = ""
+    content: (
+        Annotated[str, Field(max_length=MAX_PROMPT_CHARS)]
+        | Annotated[list[ChatContentPart], Field(max_length=MAX_CONTENT_PARTS)]
+        | None
+    ) = ""
     name: str | None = Field(default=None, max_length=128)
     tool_call_id: str | None = Field(default=None, max_length=128)
-    tool_calls: list[ToolCall] | None = None
+    tool_calls: list[ToolCall] | None = Field(default=None, max_length=MAX_TOOL_CALLS_PER_MESSAGE)
 
     def text_content(self) -> str:
         """Return the plain text content of this message."""
@@ -237,7 +244,7 @@ class ChatMessage(BaseModel):
 
 class ChatCompletionRequest(BaseModel):
     model: str = Field(min_length=1, max_length=512)
-    messages: list[ChatMessage] = Field(min_length=1)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=MAX_MESSAGES)
     max_tokens: int = Field(default=16, ge=1, le=MAX_OUTPUT_TOKENS)
     max_completion_tokens: int | None = Field(default=None, ge=1, le=MAX_OUTPUT_TOKENS)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -258,15 +265,24 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def _check_total_message_length(self) -> "ChatCompletionRequest":
-        text_chars = sum(len(message.text_content()) for message in self.messages)
-        tool_call_chars = sum(
-            len(call.function.name) + len(call.function.arguments)
-            for message in self.messages
-            if message.tool_calls
-            for call in message.tool_calls
-        )
-        tools_chars = len(json.dumps([t.model_dump() for t in self.tools])) if self.tools else 0
-        if text_chars + tool_call_chars + tools_chars > MAX_PROMPT_CHARS:
+        total_chars = 0
+        for message in self.messages:
+            if isinstance(message.content, str):
+                total_chars += len(message.content)
+            elif isinstance(message.content, list):
+                total_chars += sum(len(part.type) + len(part.text) for part in message.content)
+            total_chars += len(message.name or "") + len(message.tool_call_id or "")
+            if message.tool_calls:
+                total_chars += sum(
+                    len(call.id)
+                    + len(call.type)
+                    + len(call.function.name)
+                    + len(call.function.arguments)
+                    for call in message.tool_calls
+                )
+        if self.tools:
+            total_chars += len(json.dumps([t.model_dump() for t in self.tools]))
+        if total_chars > MAX_PROMPT_CHARS:
             raise ValueError(f"total message length must be at most {MAX_PROMPT_CHARS} characters")
         if isinstance(self.tool_choice, ToolChoiceObject):
             declared = {t.function.name for t in (self.tools or [])}
