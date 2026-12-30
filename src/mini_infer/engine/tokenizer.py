@@ -111,19 +111,22 @@ class Tokenizer:
 
     def encode_messages(
         self,
-        messages: Sequence[Mapping[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
         enable_thinking: bool | None = None,
     ) -> list[int]:
         """Encode a list of chat messages with the tokenizer chat template.
 
-        Each message maps `"role"` and `"content"` to strings. This method adds
-        the assistant generation prompt and raises `ValueError` when the
-        tokenizer has no `chat_template`.
+        Each message maps `"role"` and `"content"` (plus optional tool fields)
+        for `apply_chat_template()`. This method adds the assistant generation
+        prompt and raises `ValueError` when the tokenizer has no `chat_template`.
         """
         if not self.has_chat_template():
             raise ValueError("tokenizer has no chat_template; use encode() instead")
         kwargs: dict[str, object] = {}
+        if tools:
+            kwargs["tools"] = [dict(tool) for tool in tools]
         if enable_thinking is not None:
             kwargs["enable_thinking"] = enable_thinking
         out = self._tokenizer.apply_chat_template(
